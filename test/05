@@ -1,1 +1,168 @@
+#include "/Engine/Public/Platform.ush"
 
+#ifndef BATCH_REGIONS
+#define BATCH_REGIONS 0
+#endif
+#ifndef SOLID_TILES
+#define SOLID_TILES 0
+#endif
+
+Texture2D<float4> ProxyIds;
+RWTexture2D<uint> PacketWords;
+int2 SourceMin;
+int2 SourceSize;
+uint WordOffset;
+#if BATCH_REGIONS
+StructuredBuffer<uint4> RegionData;
+#endif
+uint PacketWidth;
+uint BlockerRowGroups;
+uint BlockerWordOffset;
+int2 BlockerMin;
+
+uint LoadWord(uint offset)
+{
+	return PacketWords[uint2(offset % PacketWidth, offset / PacketWidth)];
+}
+
+uint ReadBlocker(uint2 p)
+{
+	uint address = BlockerWordOffset + 3 * (p.y * BlockerRowGroups + p.x / 4);
+	switch (p.x & 3)
+	{
+	case 0: return LoadWord(address) & 0xffffff;
+	case 1: return (LoadWord(address) >> 24) | ((LoadWord(address + 1) & 0xffff) << 8);
+	case 2: return (LoadWord(address + 1) >> 16) | ((LoadWord(address + 2) & 0xff) << 16);
+	default: return LoadWord(address + 2) >> 8;
+	}
+}
+
+uint ReadId(uint2 p, int2 origin)
+{
+	int2 source = origin + int2(p);
+	uint3 rgb = uint3(round(ProxyIds.Load(int3(source, 0)).rgb * 255.0));
+	uint id = (rgb.r << 16) | (rgb.g << 8) | rgb.b;
+	// Zero is an absent layer even when black is a valid HitProxy. Restore a
+	// present ID by XOR with its blocker. The base is a disjoint, earlier GPU write.
+	[branch] if (BlockerRowGroups != 0) { id ^= ReadBlocker(uint2(source - BlockerMin)); }
+	return id;
+}
+
+void StoreWord(uint address, uint value)
+{
+	PacketWords[uint2(address % PacketWidth, address / PacketWidth)] = value;
+}
+
+// Four lossless 24-bit HitProxy IDs per three words. Each lane owns its
+// complete output span, including a padded tail group on a partial row.
+[numthreads(8, 8, 1)]
+void MainCS(uint3 tid : SV_DispatchThreadID)
+{
+#if BATCH_REGIONS
+	uint4 region = RegionData[2 * tid.z];
+	int2 origin = int2(region.xy);
+	uint2 size = region.zw;
+	uint base = RegionData[2 * tid.z + 1].x;
+#else
+	int2 origin = SourceMin;
+	uint2 size = uint2(SourceSize);
+	uint base = WordOffset;
+#endif
+	uint x = tid.x * 4;
+	if (x >= size.x || tid.y >= size.y) return;
+	uint4 ids;
+	[unroll] for (uint i = 0; i < 4; ++i)
+		ids[i] = ReadId(uint2(min(x + i, size.x - 1), tid.y), origin);
+	uint offset = base + 3 * (tid.y * ((size.x + 3) / 4) + tid.x);
+	StoreWord(offset, ids.x | (ids.y << 24));
+	StoreWord(offset + 1, (ids.y >> 8) | (ids.z << 16));
+	StoreWord(offset + 2, (ids.z >> 16) | (ids.w << 8));
+}
+
+// Native HitProxy views have already resolved visibility. Translate the winning
+// RGB key using this sample's CPU lookup before crossing the readback boundary.
+StructuredBuffer<uint> SelectionTable;
+uint MinKey;
+uint EntryCount;
+uint SparseTable;
+uint MissingId;
+uint BitsPerId;
+
+uint GetSelection(uint key)
+{
+	if (SparseTable == 0)
+	{
+		uint i = key - MinKey;
+		if (i < EntryCount) return SelectionTable[i];
+		return MissingId;
+	}
+	uint lo = 0, hi = EntryCount;
+	while (lo < hi)
+	{
+		uint mid = lo + (hi - lo) / 2;
+		uint candidate = SelectionTable[mid * 2];
+		if (candidate < key) lo = mid + 1;
+		else if (candidate > key) hi = mid;
+		else return SelectionTable[mid * 2 + 1];
+	}
+	return MissingId;
+}
+
+#if SOLID_TILES
+groupshared uint TileWords[64];
+#endif
+
+[numthreads(8, 8, 1)]
+void ResolveSelectionCS(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
+{
+#if SOLID_TILES
+	const uint lanes = 4;
+#else
+	uint lanes = 32 / BitsPerId;
+#endif
+	uint widthWords = (uint(SourceSize.x) + lanes - 1) / lanes;
+	bool valid = tid.x < widthWords && tid.y < uint(SourceSize.y);
+#if !SOLID_TILES
+	if (!valid) return;
+#endif
+	uint word = 0;
+	uint previousKey = 0xffffffff, selection = MissingId;
+	if (valid)
+	{
+		for (uint i = 0; i < lanes; ++i)
+		{
+			uint x = min(tid.x * lanes + i, uint(SourceSize.x) - 1);
+			uint3 rgb = uint3(round(ProxyIds.Load(int3(SourceMin + int2(x, tid.y), 0)).rgb * 255.0));
+			uint key = (rgb.r << 16) | (rgb.g << 8) | rgb.b;
+			if (key != previousKey)
+			{
+				selection = GetSelection(key);
+				previousKey = key;
+			}
+			word |= selection << (i * BitsPerId);
+		}
+		StoreWord(tid.y * widthWords + tid.x, word);
+	}
+#if SOLID_TILES
+	// All lanes participate, including those outside the last partial group.
+	TileWords[lane] = word;
+	GroupMemoryBarrierWithGroupSync();
+	if ((lane & 7) == 0)
+	{
+		uint code = word & 255;
+		uint repeated = code * 0x01010101u;
+		uint diff = word ^ repeated;
+		[unroll] for (uint x = 1; x < 8; ++x) diff |= TileWords[lane + x] ^ repeated;
+		TileWords[lane] = diff ? 0xffffffffu : code;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (lane == 0)
+	{
+		uint code = TileWords[0], diff = 0;
+		[unroll] for (uint y = 1; y < 8; ++y) diff |= TileWords[y * 8] ^ code;
+		bool full = (group.x + 1) * 32 <= uint(SourceSize.x) && (group.y + 1) * 8 <= uint(SourceSize.y);
+		uint index = group.y * ((widthWords + 7) / 8) + group.x;
+		StoreWord(widthWords * uint(SourceSize.y) + index, (full && diff == 0) ? code : 0xffffffffu);
+	}
+#endif
+}

@@ -1,4 +1,3 @@
-
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #pragma once
@@ -109,13 +108,9 @@ struct MOVIERENDERPIPELINEEXTENSIONS_API
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
 	bool bIncludeTranslucentObjects = true;
 
-	/** Add registered targets behind translucent foregrounds to RGB; keep them out of alpha. */
+	/** Add targets behind translucent surfaces to RGB. A selective draw is used automatically when a target may be translucent. Alpha uses foreground coverage. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
 	bool bIncludeBehindTranslucency = false;
-
-	/** Recover targets behind other translucent surfaces while keeping opaque blockers in the depth test. Compatible masks can share a draw. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (EditCondition = "bIncludeBehindTranslucency"))
-	bool bUseSelectivePass = false;
 
 	// Each enable flag lives next to its struct so UE displays it in the
 	// struct's header, like the Masks override. The compiler also checks

@@ -1,1 +1,134 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
 
+#pragma once
+
+#include "Graph/Nodes/MovieGraphImagePassBaseNode.h"
+#include "Graph/MovieGraphCustomMaskNode.h"
+#include "MovieGraphCustomMaskGPUNode.generated.h"
+
+UENUM(BlueprintType)
+enum class EMovieGraphCustomMaskGPUCacheUpdateMode : uint8
+{
+	/** Refresh scene and material lookup data after each rendered sample. */
+	EverySample UMETA(DisplayName = "Every Sample"),
+	/** Automatically publish a new lookup when the scene bindings change. Keep the serialized name for existing presets. */
+	OncePerRenderJob UMETA(DisplayName = "On Mapping Change")
+};
+
+/** Shares depth-ordered HitProxy layers across mask outputs. */
+UCLASS(BlueprintType)
+class MOVIERENDERPIPELINEEXTENSIONS_API
+	UMovieGraphCustomMaskGPUNode final
+	: public UMovieGraphImagePassBaseNode
+{
+	GENERATED_BODY()
+
+public:
+	UMovieGraphCustomMaskGPUNode();
+
+	virtual FEngineShowFlags GetShowFlags() const override;
+	virtual EViewModeIndex GetViewModeIndex() const override;
+	virtual bool GetAllowsShowFlagsCustomization() const override;
+	virtual bool GetAllowsCompositing() const override;
+	virtual bool GetForceLosslessCompression() const override;
+	virtual int32 GetNumSpatialSamples() const override;
+	virtual int32 GetNumSpatialSamplesDuringWarmUp() const override;
+	virtual bool GetOverrideAntiAliasing() const override;
+	virtual EAntiAliasingMethod GetAntiAliasingMethod() const override;
+	virtual void GetFormatResolveArgs(
+		FMovieGraphResolveArgs& OutMergedFormatArgs,
+		const FMovieGraphRenderDataIdentifier&
+			InRenderDataIdentifier) const override;
+	virtual bool GetNodeValidationErrors(
+		const FName& InBranchName,
+		const UMovieGraphEvaluatedConfig* InEvaluatedConfig,
+		TArray<FText>& OutValidationErrors) const override;
+	virtual void UpdateTelemetry(
+		FMoviePipelineShotRenderTelemetry* InTelemetry) const override;
+
+#if WITH_EDITOR
+	virtual FText GetNodeTitle(
+		const bool bGetDescriptive = false) const override;
+	virtual FText GetKeywords() const override;
+	virtual TArray<TPair<FName, UClass*>>
+		GetHiddenProperties() const override;
+#endif
+
+protected:
+	virtual void SetupImpl(const FMovieGraphRenderPassSetupData& InSetupData) override;
+
+	virtual TUniquePtr<
+		UE::MovieGraph::Rendering::FMovieGraphImagePassBase>
+		CreateInstance() const override;
+
+public:
+	UPROPERTY(
+		EditAnywhere,
+		BlueprintReadWrite,
+		Category = Overrides,
+		meta = (InlineEditConditionToggle))
+	uint8 bOverride_Masks : 1;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
+	uint8 bOverride_AdditionalMasks : 1;
+
+	UPROPERTY(
+		EditAnywhere,
+		BlueprintReadWrite,
+		Category = Overrides,
+		meta = (InlineEditConditionToggle))
+	uint8 bOverride_SpatialSampleCount : 1;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
+	uint8 bOverride_bSkipRenderingDuringWarmUp : 1;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
+	uint8 bOverride_CacheUpdateMode : 1;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
+	uint8 bOverride_ReadbackSlots : 1;
+
+	/**
+	 * Each item produces one RGBA render pass. Alpha combines the visible
+	 * coverage selected by R, G, and B.
+	 */
+	UPROPERTY(
+		EditAnywhere,
+		BlueprintReadWrite,
+		Category = "Masks",
+		meta = (
+			EditCondition = "bOverride_Masks",
+			TitleProperty = "MaskName"))
+	TArray<FMovieGraphCustomMaskDefinition> Masks;
+
+	/** Preset-specific outputs. Evaluated alongside Masks with one shared, unique name namespace. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Masks", meta = (EditCondition = "bOverride_AdditionalMasks"))
+	FMovieGraphCustomMaskList AdditionalMasks;
+
+	// Snapshot the evaluated value at shot setup so in-flight copies keep the
+	// same ring capacity through teardown.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (ClampMin = "2", ClampMax = "32", EditCondition = "bOverride_ReadbackSlots", ToolTip = "Direct GPU readback slots per camera and layer. More slots can reduce waits and increase staging memory. Applied at shot setup."))
+	int32 ReadbackSlots = 6;
+
+	/** Number of sub-pixel jitter renders performed per temporal sample. */
+	UPROPERTY(
+		EditAnywhere,
+		BlueprintReadWrite,
+		Category = "Settings",
+		meta = (
+			UIMin = "1",
+			ClampMin = "1",
+			EditCondition = "bOverride_SpatialSampleCount"))
+	int32 SpatialSampleCount = 1;
+
+	/** Skip the sample pass when Movie Render Graph discards warm-up output. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (EditCondition = "bOverride_bSkipRenderingDuringWarmUp"))
+	bool bSkipRenderingDuringWarmUp = true;
+
+	/**
+	 * On Mapping Change validates rendered samples and reuses unchanged mappings.
+	 * Every Sample forces reconstruction for reference comparisons.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (EditCondition = "bOverride_CacheUpdateMode"))
+	EMovieGraphCustomMaskGPUCacheUpdateMode CacheUpdateMode = EMovieGraphCustomMaskGPUCacheUpdateMode::OncePerRenderJob;
+};

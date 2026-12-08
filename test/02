@@ -11,7 +11,6 @@
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
 #include "EngineUtils.h"
-#include "Graph/MovieGraphBlueprintLibrary.h"
 #include "Graph/MovieGraphPipeline.h"
 #include "Graph/Renderers/MovieGraphDeferredPass.h"
 #include "GameFramework/Actor.h"
@@ -35,6 +34,7 @@
 #include "Materials/Material.h"
 #endif
 #include "Modules/ModuleManager.h"
+#include "Tasks/Task.h"
 #include "HAL/PlatformTime.h"
 #include "RenderingThread.h"
 #include "RHIGPUReadback.h"
@@ -55,88 +55,7 @@ THIRD_PARTY_INCLUDES_END
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MovieGraphCustomMaskNode)
 
-DEFINE_LOG_CATEGORY_STATIC(LogMovieGraphCustomMask, Log, All);
-
 extern ENGINE_API const TSparseArray<HHitProxy*>& GetAllHitProxies();
-
-namespace UE::MoviePipelineExtensions::Private
-{
-	static TAutoConsoleVariable<int32> CVarCustomMaskOverscan(
-		TEXT("r.MovieGraph.CustomMask.Overscan"), 0,
-		TEXT("CPU and GPU masks: 0 renders the camera aperture, 1 follows camera/graph overscan and submits all margins. Read once per shot."));
-
-	static bool ResolveCustomMaskCameraOverscan(const UMovieGraphEvaluatedConfig& Config)
-	{
-		// Production integration: read the evaluated Globals setting from Config here.
-		return CVarCustomMaskOverscan.GetValueOnGameThread() != 0;
-	}
-
-	void FCustomMaskRenderGeometry::Prepare(const FMovieGraphTimeStepData& Time, const UMovieGraphImagePassBaseNode& Settings,
-		const UMovieGraphDefaultRenderer& Renderer, const int32 CameraIndex)
-	{
-		if (!bUseCameraOverscan.IsSet())
-		{
-			bUseCameraOverscan = ResolveCustomMaskCameraOverscan(*Time.EvaluatedConfig);
-		}
-		if (!UsesAperture()) { return; }
-
-		auto Camera = Renderer.GetCameraInfo(CameraIndex);
-		const float Aspect = Camera.bAllowCameraAspectRatio && Camera.ViewInfo.bConstrainAspectRatio ? Camera.ViewInfo.AspectRatio : 0.f;
-		// GetOverscannedResolution(Config, 0) can still reapply a global override.
-		FullSize = UMovieGraphBlueprintLibrary::GetDesiredOutputResolution(Time.EvaluatedConfig, Aspect);
-		Camera.ViewInfo.ClearOverscan();
-		ApertureFOV = Camera.ViewInfo.FOV;
-
-		// Match the native zero-overscan deferred pass, including UE's separate
-		// rounding for tile overlap and padded render-target size.
-		TileSize = FIntPoint::DivideAndRoundUp(FullSize, Settings.GetTileCount());
-		const float Overlap = Settings.GetTileOverlapPercentage() / 100.f;
-		TilePad = FIntPoint(FMath::CeilToInt(TileSize.X * Overlap), FMath::CeilToInt(TileSize.Y * Overlap));
-		BackbufferSize = UE::MoviePipeline::ScaleResolutionByOverscan(Overlap * 2.f, TileSize);
-	}
-
-	void FCustomMaskRenderGeometry::ApplyToCamera(MovieGraph::DefaultRenderer::FCameraInfo& Camera, const FIntPoint GraphBackbuffer) const
-	{
-		Camera.ViewInfo.ClearOverscan();
-		Camera.ViewInfo.FOV = ApertureFOV;
-		Camera.TilingParams.TileSize = TileSize;
-		Camera.TilingParams.OverlapPad = FVector2f(TilePad);
-		// DeferredPass normalized the pixel jitter against its original backbuffer.
-		Camera.ProjectionMatrixJitterAmount.X *= double(GraphBackbuffer.X) / BackbufferSize.X;
-		Camera.ProjectionMatrixJitterAmount.Y *= double(GraphBackbuffer.Y) / BackbufferSize.Y;
-	}
-
-	void FCustomMaskRenderGeometry::ApplyToSample(MovieGraph::FMovieGraphSampleState& Sample) const
-	{
-		if (UsesAperture())
-		{
-			// DeferredPass calculates its local offset before the projection hook.
-			const FIntPoint TileIndex = (Sample.OverlappedOffset + Sample.OverlappedPad) / Sample.UnpaddedTileSize;
-			Sample.OverlappedOffset = TileIndex * TileSize - TilePad;
-			Sample.OverlappedPad = TilePad;
-			Sample.UnpaddedTileSize = TileSize;
-			Sample.BackbufferResolution = BackbufferSize;
-			Sample.AccumulatorResolution = FullSize;
-			Sample.OverscannedResolution = FullSize;
-			Sample.OverscanFraction = 0.f;
-			Sample.CropRectangle = FIntRect();
-		}
-		else if (Sample.OverscanFraction == 0.f && Sample.CropRectangle == FIntRect(FIntPoint::ZeroValue, Sample.OverscannedResolution))
-		{
-			// Following a camera with no overscan produces no crop for downstream consumers.
-			Sample.CropRectangle = FIntRect();
-		}
-		if (!bLoggedGeometry && !Sample.TraversalContext.Time.bDiscardOutput)
-		{
-			bLoggedGeometry = true;
-			UE_LOG(LogMovieGraphCustomMask, Display,
-				TEXT("[CustomMask] renderer=%s camera=%s mode=%s output=%s backbuffer=%s overscanFraction=%g crop=%s"),
-				*Sample.TraversalContext.RenderDataIdentifier.RendererName, *Sample.TraversalContext.RenderDataIdentifier.CameraName,
-				UsesAperture() ? TEXT("Aperture") : TEXT("CameraOverscan"), *Sample.AccumulatorResolution.ToString(),
-				*Sample.BackbufferResolution.ToString(), Sample.OverscanFraction, *Sample.CropRectangle.ToString());
-		}
-	}
-}
 
 // The RGB mask and stencil ID nodes use different accumulator layouts.
 // Keep this node's implementation types in their own namespace so the linker
@@ -372,6 +291,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		FString Name;
 		bool bIncludeTranslucentObjects = true;
 		bool bIncludeBehindTranslucency = false;
+		bool bUseSelectivePass = false;
 		// Index by the accumulator's compact ID. Both blend modes share the
 		// same RGB selection, and the no-primitive sentinel stays unselected.
 		uint8 StencilChannelBits[NoPrimitiveStencilId + 1] = {};
@@ -654,6 +574,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		OutMask.Name = MoveTemp(Name);
 		OutMask.bIncludeTranslucentObjects = InDefinition.bIncludeTranslucentObjects;
 		OutMask.bIncludeBehindTranslucency = InDefinition.bIncludeBehindTranslucency;
+		OutMask.bUseSelectivePass = InDefinition.bIncludeBehindTranslucency && InDefinition.bUseSelectivePass;
 		static_assert(TranslucentStencilFlag == NumStencilValues && NoPrimitiveStencilId == 2 * NumStencilValues);
 		FMemory::Memcpy(OutMask.StencilChannelBits, StencilBits, sizeof(StencilBits));
 		FMemory::Memcpy(OutMask.StencilChannelBits + TranslucentStencilFlag, StencilBits, sizeof(StencilBits));
@@ -827,12 +748,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		TMap<FPrimitiveComponentId, TWeakObjectPtr<const UPrimitiveComponent>> ComponentsById;
 		TSet<FPrimitiveComponentId> OpaquePrimitives;
 		TArray<TSet<FPrimitiveComponentId>> AttributeTargets;
-		// The target sets follow effective RGB membership. A mixed component can
-		// belong to OpaquePrimitives and still have a translucent selected section.
-		TBitArray<> MaskNeedsSelective;
-		bool bHasAlwaysSelectableTranslucency = false;
 
 		bool bBuilt = false;
+		FCustomMaskHitProxyRegistry Registry;
 		bool bSelectionOverflow = false;
 
 		// Keep codes stable across the temporal samples that share an
@@ -930,7 +848,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			FBinding Binding;
 			FPrimitiveComponentId Primitive;
 			uint64 Seen = 0;
-			bool bUncertainMaterial = false;
 			uint16 BaseId = MAX_uint16;
 			uint16 Selection = NoPrimitiveStencilId;
 			FSoftObjectPath Material;
@@ -947,6 +864,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		TArray<int32> ChangedSources;
 		uint64 TargetRevision = 0;
 		uint64 Epoch = 0;
+		bool bHasSelectiveMasks = false;
 		bool bMaterials = false, bActorTags = false, bComponentTags = false;
 
 		void UpdateFromHitProxies(TConstArrayView<FCompiledCustomMask> AllMasks, bool bUseAttributes, bool bForce,
@@ -957,6 +875,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			const TConstArrayView<FCompiledCustomMask> Masks = bUseAttributes ? AllMasks : TConstArrayView<FCompiledCustomMask>();
 			if (Epoch == 0)
 			{
+				bHasSelectiveMasks = AllMasks.ContainsByPredicate([](const FCompiledCustomMask& Mask) { return Mask.bUseSelectivePass; });
 				for (const auto& Mask : Masks)
 				{
 					for (const auto& Channel : Mask.Channels)
@@ -975,7 +894,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			ChangedSources.Reset();
 			int32 Cursor = 0, Visited = 0, MappedCount = 0;
 			bool bSlotsChanged = false;
-			bool bAlwaysSelectableTranslucency = false;
 			// Scan allocated indices only. UE 5.7 exposes no registry revision or
 			// notification covering in-place stencil, blend and public tag mutations.
 			// Num() alone misses slot reuse. Ignore proxies that cannot affect a mask.
@@ -1018,39 +936,24 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				if (bSlotsChanged) { ScratchSlots.Add(Current); }
 				++MappedCount;
 				auto& Source = Sources[SourceIndex];
-				if (Source.Seen == Epoch)
-				{
-					if (!bAlwaysSelectableTranslucency && (Source.bUncertainMaterial || (Source.BaseId & TranslucentStencilFlag)))
-					{
-						bAlwaysSelectableTranslucency = (*It)->AlwaysAllowsTranslucentPrimitives();
-					}
-					continue;
-				}
+				if (Source.Seen == Epoch) { continue; }
 				Source.Seen = Epoch;
 				++Visited;
 				const auto Primitive = Component->GetPrimitiveSceneId();
 				const auto* Material = Component->GetMaterial(FMath::Max(0, Slot));
 				const uint16 Base = uint16(FMath::Clamp(Component->CustomDepthStencilValue, 0, 255)) |
 					(Material && IsTranslucentBlendMode(*Material) ? TranslucentStencilFlag : 0);
-				const bool bUnknown = !Material || (Slot < 0 && Component->GetNumMaterials() != 1);
-				// Some proxies explicitly include translucent blockers in the opaque
-				// HitProxy view. Preserve the independent depth test in that case.
-				if (!bAlwaysSelectableTranslucency && (bUnknown || (Base & TranslucentStencilFlag)))
-				{
-					bAlwaysSelectableTranslucency = (*It)->AlwaysAllowsTranslucentPrimitives();
-				}
 				// Path selectors follow renames as well as material replacement. A
 				// stencil-only job never constructs paths or inspects either tag array.
 				const FSoftObjectPath Path = bMaterials && Material && (Slot >= 0 || Component->GetNumMaterials() == 1)
 					? FSoftObjectPath(Material) : FSoftObjectPath();
-				if (!bForce && Source.BaseId == Base && Source.bUncertainMaterial == bUnknown && Source.Primitive == Primitive && Source.Material == Path &&
+				if (!bForce && Source.BaseId == Base && Source.Primitive == Primitive && Source.Material == Path &&
 					(!bActorTags || (Actor ? Source.ActorTags == Actor->Tags : Source.ActorTags.IsEmpty())) &&
 					(!bComponentTags || Source.ComponentTags == Component->ComponentTags))
 				{
 					continue;
 				}
 				bTargetsDirty = true;
-				Source.bUncertainMaterial = bUnknown;
 				Source.BaseId = Base;
 				Source.Primitive = Primitive;
 				Source.Material = Path;
@@ -1071,7 +974,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				}
 				bTargetsDirty = true;
 			}
-			bHasAlwaysSelectableTranslucency = bAlwaysSelectableTranslucency;
 			const bool bPublish = bTargetsDirty || bSlotsChanged || MappedCount != Slots.Num();
 			const double Checked = FPlatformTime::Seconds();
 			CheckMs += (Checked - Start) * 1000.;
@@ -1086,47 +988,25 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					{Source.Material, Source.ActorTags, Source.ComponentTags}, Masks, NewMembership);
 			}
 			if (NewMembership) { Membership = MoveTemp(NewMembership); }
-			if (bTargetsDirty)
+			if (bTargetsDirty && bHasSelectiveMasks)
 			{
 				++TargetUpdates;
 				++TargetRevision;
 				SelectivePrimitives.Reset();
 				OpaquePrimitives.Reset();
 				ComponentsById.Reset();
-				bool StencilNeedsSelective[NumStencilValues]{};
-				MaskNeedsSelective.Init(false, AllMasks.Num());
 				AttributeTargets.SetNum(Masks.Num());
 				for (auto& Targets : AttributeTargets) { Targets.Reset(); }
 				for (const auto& Source : Sources)
 				{
-					const bool bMayBeTranslucent = Source.bUncertainMaterial || (Source.BaseId & TranslucentStencilFlag);
-					StencilNeedsSelective[uint8(Source.BaseId)] |= bMayBeTranslucent;
 					SelectivePrimitives.FindOrAdd(uint8(Source.BaseId)).Add(Source.Primitive);
 					ComponentsById.Add(Source.Primitive, Source.Binding.Component);
 					if (!(Source.BaseId & TranslucentStencilFlag)) { OpaquePrimitives.Add(Source.Primitive); }
 					for (int32 M = 0; M < Masks.Num(); ++M)
 					{
+						if (!Masks[M].bUseSelectivePass) { continue; }
 						const uint8* Table = Membership ? Membership->ChannelBits[M].GetData() : Masks[M].StencilChannelBits;
-						if (Masks[M].bIncludeBehindTranslucency && Table[Source.Selection])
-						{
-							AttributeTargets[M].Add(Source.Primitive);
-							if (bMayBeTranslucent) { MaskNeedsSelective[M] = true; }
-						}
-					}
-				}
-				if (!bUseAttributes)
-				{
-					for (int32 M = 0; M < AllMasks.Num(); ++M)
-					{
-						if (!AllMasks[M].bIncludeBehindTranslucency) { continue; }
-						for (int32 Id = 0; Id < NumStencilValues; ++Id)
-						{
-							if (StencilNeedsSelective[Id] && AllMasks[M].StencilChannelBits[Id])
-							{
-								MaskNeedsSelective[M] = true;
-								break;
-							}
-						}
+						if (Table[Source.Selection]) { AttributeTargets[M].Add(Source.Primitive); }
 					}
 				}
 			}
@@ -1156,8 +1036,69 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 	};
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCustomMaskManualSelectiveTest, "MovieGraph.CustomMask.ManualSelectiveSettings",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	bool FCustomMaskManualSelectiveTest::RunTest(const FString&)
+	{
+		FMovieGraphCustomMaskDefinition Definition;
+		TestFalse(TEXT("Selective defaults off"), Definition.bUseSelectivePass);
+		uint8 StencilBits[NumStencilValues]{};
+		for (bool bBehind : {false, true})
+		{
+			for (bool bSelective : {false, true})
+			{
+				for (bool bIncludeTranslucent : {false, true})
+				{
+					Definition.bIncludeBehindTranslucency = bBehind;
+					Definition.bUseSelectivePass = bSelective;
+					Definition.bIncludeTranslucentObjects = bIncludeTranslucent;
+					FCompiledCustomMask Compiled;
+					CompileMaskDefinition(Definition, TEXT("Manual"), StencilBits, Compiled);
+					TestEqual(TEXT("Background follows Include Behind Translucency"), Compiled.bIncludeBehindTranslucency, bBehind);
+					TestEqual(TEXT("Selective requires both per-mask switches"), Compiled.bUseSelectivePass, bBehind && bSelective);
+				}
+			}
+		}
+		return true;
+	}
+
 	// Exercise UE's real sparse slot allocator and mutable UObject properties.
 	// Pin old snapshots during every transition, as delayed readback workers do.
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCustomMaskRegistrySignatureTest, "MovieGraph.CustomMask.RegistrySignature",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	bool FCustomMaskRegistrySignatureTest::RunTest(const FString&)
+	{
+		FCustomMaskHitProxyRegistry Registry;
+		FMovieGraphTimeStepData Time{};
+		int32 Checks = 0;
+		double CheckMs = 0;
+		auto Changed = [&] { return Registry.HasChanged(Time, Checks, CheckMs); };
+		Time.OutputFrameNumber = 0;
+		Time.bDiscardOutput = true;
+		TestTrue(TEXT("first snapshot"), Changed());
+		Time.bDiscardOutput = false;
+		TestFalse(TEXT("first output checks the registry after discarded samples"), Changed());
+		TestEqual(TEXT("separate warmup and output checks"), Checks, 2);
+		TOptional<HActor> Proxy, Replacement;
+		Proxy.Emplace(nullptr, nullptr, 0, 0);
+		TestFalse(TEXT("later temporal sample keeps its frame snapshot"), Changed());
+		TestEqual(TEXT("no second scan for that output frame"), Checks, 2);
+		++Time.OutputFrameNumber;
+		TestTrue(TEXT("new proxy detected on next frame"), Changed());
+		++Time.OutputFrameNumber;
+		TestFalse(TEXT("unchanged signature skips bindings"), Changed());
+		const FColor PreviousId = Proxy->Id.GetColor();
+		Proxy.Reset();
+		Replacement.Emplace(nullptr, nullptr, 0, 0);
+		TestEqual(TEXT("replacement has the same registry ID"), Replacement->Id.GetColor(), PreviousId);
+		++Time.OutputFrameNumber;
+		TestTrue(TEXT("a different pointer in the same slot changes the signature"), Changed());
+		Replacement.Reset();
+		++Time.OutputFrameNumber;
+		TestTrue(TEXT("removed proxy detected"), Changed());
+		return true;
+	}
+
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCustomMaskBindingTest, "MovieGraph.CustomMask.BindingChanges",
 		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 	bool FCustomMaskBindingTest::RunTest(const FString&)
@@ -1171,6 +1112,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		Second->CustomDepthStencilValue = 39;
 		FCompiledCustomMask Mask;
 		Mask.bIncludeBehindTranslucency = true;
+		Mask.bUseSelectivePass = true;
 		Mask.AttributeChannels = 7;
 		Mask.Channels[0].ActorTags.Compile(TEXT("vehicle*"));
 		Mask.Channels[1].ComponentTags.Compile(TEXT("window"));
@@ -1192,7 +1134,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			return Lookup->Membership ? Lookup->Membership->ChannelBits[0][Id] : Mask.StencilChannelBits[Id];
 		};
 		Check();
-		TestFalse(TEXT("opaque material uses the background"), bool(Cache.MaskNeedsSelective[1]));
+		TestTrue(TEXT("explicit opaque target participates in Selective"), Cache.AttributeTargets[0].Contains(First->GetPrimitiveSceneId()));
 		const auto Original = Cache.Cache;
 		TestEqual(TEXT("material selects blue"), Bits(Original), uint8(4));
 		Check();
@@ -1209,10 +1151,10 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		Check();
 		TestTrue(TEXT("material changed blend in place"), !!(Cache.Cache->Resolve(Key) & TranslucentStencilFlag));
 		TestTrue(TEXT("changed primitive is a selective target"), Cache.AttributeTargets[0].Contains(First->GetPrimitiveSceneId()));
-		TestTrue(TEXT("translucent material activates Selective"), bool(Cache.MaskNeedsSelective[1]));
+		TestTrue(TEXT("unchecked translucent target stays out of Selective"), Cache.AttributeTargets[1].IsEmpty());
 		Mat->BlendMode = BLEND_Opaque;
 		Check();
-		TestFalse(TEXT("opaque material returns to the background"), bool(Cache.MaskNeedsSelective[1]));
+		TestTrue(TEXT("unchecked opaque target stays out of Selective"), Cache.AttributeTargets[1].IsEmpty());
 		Proxy.SafeRelease();
 		Proxy = new HActor(nullptr, Second.Get(), 0, 0);
 		TestEqual(TEXT("engine reused slot"), HitProxyColorToIndex(Proxy->Id.GetColor()), Key);
@@ -1597,16 +1539,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		{
 			bIsInitialized = false;
 			PlaneSize = FIntPoint::ZeroValue;
-		}
-
-		void CopyBackgroundHistory(const FCustomMaskAccumulator& Background)
-		{
-			check(Background.bIsInitialized);
-			PlaneSize = Background.PlaneSize;
-			StorageRect = Background.StorageRect;
-			EvaluationRect = Background.EvaluationRect;
-			Storage = Background.Storage;
-			bIsInitialized = true;
 		}
 
 		struct FDeferredMaskSample
@@ -2428,7 +2360,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		X.InitHelper(0, Size.X, 0);
 		Y.InitHelper(0, Size.Y, 0);
 		int32 MaxError = 0;
-		FCustomMaskAccumulator Old, ActivatedMidFrame;
+		FCustomMaskAccumulator Old;
 		Old.InitMemory(Size, {});
 		FSelectiveCoverageFrame New;
 		for (int32 T = 0; T < 7; ++T)
@@ -2447,13 +2379,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				}
 			}
 			const FVector2D Shift(double(T+1)/8., double(7-T)/8.);
-			// The fourth temporal is the first independent draw. Compare copying
-			// the previous three unrounded samples with the uninterrupted reference.
-			if (T == 3) { ActivatedMidFrame.CopyBackgroundHistory(Old); }
-			if (T >= 3)
-			{
-				ActivatedMidFrame.AccumulatePixelData({Raw.GetData(), Size.X}, Map, Size, Full, FIntPoint::ZeroValue, Shift, X, Y);
-			}
 			Old.AccumulatePixelData({Raw.GetData(), Size.X}, Map, Size, Full, FIntPoint::ZeroValue, Shift, X, Y);
 			if (T == 0 || T == 6)
 			{
@@ -2482,8 +2407,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// Simulate a second overlapping component copy in the same temporal.
 			New.Add(Rows, Map, Size, Read, MakeArrayView(&Dest,1), Shift, false, X,Y);
 		}
-		FCustomMaskPassBitmaps Expected, Actual, FromBackground;
-		ActivatedMidFrame.FetchFinalPixelData(Plan, MakeArrayView(&Mask,1), false, nullptr, FromBackground);
+		FCustomMaskPassBitmaps Expected, Actual;
 		Old.FetchFinalPixelData(Plan, MakeArrayView(&Mask,1), false, nullptr, Expected);
 		New.Fetch(Plan, MakeArrayView(&Mask,1), nullptr, Actual);
 		for (int32 Row = 0; Row < Size.Y; ++Row)
@@ -2491,10 +2415,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			TArray<FColor> A, B;
 			A.Init(FColor(0,0,0,137), Size.X);
 			B = A;
-			auto WithPrefix = A;
-			FromBackground.Layers[0].AuxiliaryRows[Row].MergeBehind(WithPrefix.GetData(), 0);
 			Expected.Layers[0].AuxiliaryRows[Row].MergeBehind(A.GetData(),0);
-			if (WithPrefix != A) { AddError(TEXT("Activating Selective lost background temporal history")); return false; }
 			Actual.Layers[0].AuxiliaryRows[Row].MergeBehind(B.GetData(),0);
 			for (int32 I = 0; I < Size.X; ++I)
 			{
@@ -2536,61 +2457,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		FCustomMaskBitmapPlan BackgroundBitmaps;
 		TArray<FSelectivePassPlan> SelectivePasses;
 		TArray<FSelectiveOutputRoute> SelectiveOutputs;
+		int32 NumSelectivePasses = 0;
 		bool bDetailedTiming = false;
-	};
-
-	struct FSelectiveActivation
-	{
-		int32 Pass;
-		const TCHAR* Reason;
-		TSharedPtr<FCustomMaskAccumulator> Accumulator;
-	};
-
-	// Only the first background submission of the activation temporal owns this
-	// handoff. Its ordered worker copies all earlier tiles, spatial samples and
-	// temporal weights before adding the current sample. No GPU fence is needed.
-	struct FSelectiveBackgroundPrefix
-	{
-		TArray<FSelectiveActivation> Targets;
-		UE::Tasks::FTaskEvent Ready{UE_SOURCE_LOCATION};
-
-		void CopyFrom(const FCustomMaskAccumulator& Background, const FMovieGraphTraversalContext& Context)
-		{
-			if (Background.bIsInitialized)
-			{
-				for (const auto& Target : Targets)
-				{
-					const double Start = FPlatformTime::Seconds();
-					Target.Accumulator->CopyBackgroundHistory(Background);
-					UE_LOG(LogMovieGraphCustomMask, Display,
-						TEXT("[CustomMaskPerf] Stage=SelectivePrefixCopy layer=%s camera=%s frame=%d temporal=%d pass=%d reason=%s copyMs=%.3f"),
-						*Context.RenderDataIdentifier.LayerName, *Context.RenderDataIdentifier.CameraName, Context.Time.OutputFrameNumber,
-						Context.Time.TemporalSampleIndex, Target.Pass, Target.Reason, (FPlatformTime::Seconds() - Start) * 1000.);
-				}
-			}
-			Ready.Trigger();
-		}
-
-		// A cancelled or failed readback can drop its args without running the worker.
-		~FSelectiveBackgroundPrefix() { Ready.Trigger(); }
-	};
-
-	// Built on the game thread for each temporal. Workers receive only the
-	// completion count and, on a material transition, their ordered prefix.
-	struct FSelectiveSampleRouting
-	{
-		TArray<int32> DrawPasses;
-		TArray<int32> BackgroundInputs;
-		TArray<FSelectiveActivation> PassesToSeed;
-		int32 BackgroundOnlyCount = 0;
-
-		int32 NumSelectiveDraws() const { return FMath::Max(0, DrawPasses.Num() - 2); }
-	};
-
-	struct FCustomMaskSampleMapping
-	{
-		TSharedPtr<const FCustomMaskHitProxyLookup> Lookup;
-		TSharedPtr<FSelectiveSampleRouting> Routing;
 	};
 
 	struct FCustomMaskAccumulationArgs
@@ -2599,8 +2467,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 	{
 		TSharedPtr<const FCustomMaskHitProxyLookup> CacheData;
 		FMoviePipelineAccumulatorPoolPtr PoolForFinalRelease;
-		TSharedPtr<FSelectiveBackgroundPrefix> BackgroundPrefix;
-		int32 BackgroundOnlyCount = 0;
 		int32 PassIndex = 0;
 		FIntPoint ReadbackOffset = FIntPoint::ZeroValue;
 		TOptional<FIntRect> SelectiveOutputRect;
@@ -2628,7 +2494,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		struct FCombinedMaskFrame
 		{
 			TMap<int32, FCustomMaskPassBitmaps> Passes;
-			int32 BackgroundOnlyCount = 0;
 			int64 BitmapBytes = 0;
 			double AccumulationWorkerMs = 0, BitmapWorkerMs = 0;
 		};
@@ -2642,7 +2507,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			TMap<int32, double> FirstSubmitSeconds;
 			// Only a delayed renderer with a changing scene needs to retrieve a
 			// previous temporal's lookup. All spatial draws in that temporal use it.
-			TMap<int32, TMap<int32, FCustomMaskSampleMapping>> DelayedSamplesByFrame;
+			TMap<int32, TMap<int32, TSharedPtr<const FCustomMaskHitProxyLookup>>> DelayedLookupsByFrame;
 			TSet<int32> DirectFramesInFlight;
 			int64 PendingBitmapBytes = 0;
 		};
@@ -2692,7 +2557,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			UE::MovieGraph::IMovieGraphOutputMerger,
 			ESPMode::ThreadSafe>
 			OutputMerger = MaskArgs->OutputMerger.Pin();
-		auto BackgroundPrefix = MoveTemp(MaskArgs->BackgroundPrefix);
 		if (!OutputMerger)
 		{
 			return;
@@ -2711,11 +2575,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			return;
 		}
 
-		if (BackgroundPrefix)
-		{
-			BackgroundPrefix->CopyFrom(*Accumulator, SampleStatePayload->TraversalContext);
-			BackgroundPrefix.Reset();
-		}
 		if (MaskArgs->HistoryImage.IsValid())
 		{
 			// MovieGraph serializes tasks for a logical pass. Each history
@@ -2869,8 +2728,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			MaskArgs->Combination->PendingBitmapBytes += BitmapBytes;
 			// Each physical pass in the plan contributes one entry. Outputs
 			// sharing that pass must not increase the completion count.
-			if (MaskArgs->PassIndex == 1) { Frame.BackgroundOnlyCount = MaskArgs->BackgroundOnlyCount; }
-			bFrameComplete = Frame.Passes.Num() + Frame.BackgroundOnlyCount == PassPlan.RequiredPasses.Num();
+			bFrameComplete = Frame.Passes.Num() == PassPlan.RequiredPasses.Num();
 			if (bFrameComplete)
 			{
 				CompletedFrame = MoveTemp(Frame);
@@ -2878,7 +2736,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					SampleStatePayload->TraversalContext.Time.OutputFrameNumber, FirstSubmitSeconds);
 				MaskArgs->Combination->Frames.Remove(
 					SampleStatePayload->TraversalContext.Time.OutputFrameNumber);
-				MaskArgs->Combination->DelayedSamplesByFrame.Remove(SampleStatePayload->TraversalContext.Time.OutputFrameNumber);
+				MaskArgs->Combination->DelayedLookupsByFrame.Remove(SampleStatePayload->TraversalContext.Time.OutputFrameNumber);
 			}
 		}
 		const FIntPoint OutputSize = SampleStatePayload->AccumulatorResolution;
@@ -2913,7 +2771,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			const FCompiledCustomMask& Mask = AllMasks[MaskIndex];
 			const FCustomMaskPassPlan::FSelectiveOutputRoute& SelectiveOutput = PassPlan.SelectiveOutputs[MaskIndex];
 			const FCustomMaskPassBitmaps* Selective = SelectiveOutput.PassIndex != INDEX_NONE
-				? CompletedFrame.Passes.Find(SelectiveOutput.PassIndex) : nullptr;
+				? &CompletedFrame.Passes.FindChecked(SelectiveOutput.PassIndex) : nullptr;
 			// Each pass supplies target coverage after its own depth test.
 			// Front-translucency coverage can round to zero at an edge or be
 			// unavailable for the winning HitProxy. Gating with it would discard
@@ -3113,15 +2971,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 						[this, Limit, Reason](FRHICommandListImmediate& RHICmdList)
 						{
 							++PollCommands;
-							if (Reason == ECompletionReason::ShotEnd)
+							if (Reason == ECompletionReason::ShotEnd || OutstandingSubmissions.Load() >= Limit)
 							{
 								while (TryCompleteOldestReady(Reason)) {}
-							}
-							else if (OutstandingSubmissions.Load() >= Limit && TryCompleteOldestReady(Reason))
-							{
-								// Hand back a second already-signaled slot while the producer
-								// is stalled. Keep one poll bounded to two maps/copies.
-								TryCompleteOldestReady(Reason);
 							}
 							// A fence recorded in the immediate list cannot signal until
 							// the list is submitted. Dispatch once per batch without
@@ -3182,14 +3034,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		{
 			check(IsInRenderingThread());
 			const double CommandStart = SubmittedAt ? FPlatformTime::Seconds() : 0.;
-			// Capacity was reserved on the game thread, so a new copy does not
-			// need to drain every ready image. Recover up to two FIFO entries:
-			// one keeps pace with the producer and the second reduces backlog.
-			// This bounds consecutive map/memcpy/worker launches per submission.
-			if (TryCompleteOldestReady(ECompletionReason::Ready))
-			{
-				TryCompleteOldestReady(ECompletionReason::Ready);
-			}
+			// Return the whole signaled FIFO prefix before submitting the next copy.
+			while (TryCompleteOldestReady(ECompletionReason::Ready)) {}
 			check(NumPending < Slots.Num());
 			FReadbackSlot& Slot = Slots[NextIndex];
 			const FIntPoint Size = CopyRect.Size();
@@ -3530,13 +3376,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					{
 						AccumulateCustomMaskSample(MoveTemp(PixelsForTask), Sample, Args);
 					}
-					else
+					else if (Sample->bFetchFromAccumulator)
 					{
-						Args->BackgroundPrefix.Reset();
-						if (Sample->bFetchFromAccumulator)
-						{
-							StaticCastSharedPtr<FCustomMaskAccumulator>(Instance->Accumulator)->Reset();
-						}
+						StaticCastSharedPtr<FCustomMaskAccumulator>(Instance->Accumulator)->Reset();
 					}
 					if (!ConsumersLeft || --(*ConsumersLeft) == 0) { CpuReadbackBytes -= Bytes; }
 					if (Sample->bFetchFromAccumulator)
@@ -3721,6 +3563,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// the last Render call. Report it before the pipeline finalizes.
 			ReportReadbackFailure();
 			FMovieGraphDeferredPass::Teardown();
+			MaskGeometry = {};
 			RenderDataIdentifiers.Reset();
 			CompiledMasks.Reset();
 			HitProxyCache.Reset();
@@ -3729,9 +3572,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			SelectiveReadbackHistory.Reset();
 			DeferredHistoryFrame.Reset();
 			SelectionFrame.Reset();
-			SelectiveFrame.Reset();
-			StartedSelectivePasses.Reset();
-			CurrentRouting.Reset();
 			SelectiveShareCandidates.Reset();
 			EquivalentGroups.Reset();
 			ActiveCoverage.Reset();
@@ -3810,7 +3650,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// Compact at a frame boundary only if the dictionary is under pressure.
 			bResetSelectionDictionary = SelectionFrame != InTimeData.OutputFrameNumber &&
 				(HitProxyCache->SelectionIds.Num() > 8192 || CacheUpdateMode == EMovieGraphCustomMaskCacheUpdateMode::EverySample);
-			if (bResetSelectionDictionary) { HitProxyCache->ResetSelectionIds(); }
 			SelectionFrame = InTimeData.OutputFrameNumber;
 
 #if WITH_EDITOR
@@ -3841,7 +3680,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					const auto* History = SelectiveReadbackHistory.Find(PassIndex);
 					// Spread a small number of reusable surfaces over the end of the shutter.
 					// This decision only selects a storage location; actual bounds decide the copy.
-					bHoldCurrentTarget = Remaining > 0 && (Remaining == 1 || int64(Remaining) * CurrentRouting->NumSelectiveDraws() <= GetHoldingSlotLimit()) &&
+					bHoldCurrentTarget = Remaining > 0 && (Remaining == 1 || int64(Remaining) * PassPlan->NumSelectivePasses <= GetHoldingSlotLimit()) &&
 						(!History || (!History->Failure && History->Bounds.IsSet() && CountPixels(*History->Bounds) <= int64(History->Size.X) * History->Size.Y / 8));
 				}
 				RenderDataIdentifier.SubResourceName = GetMaskPassName(PassIndex);
@@ -3867,14 +3706,16 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				// Selective scene views need primitive IDs before their submission.
 				if (PassIndex == 0 && !HitProxyCache->bBuilt)
 				{
-					RefreshHitProxyCache();
+					RefreshHitProxyCache(InTimeData);
 				}
 			};
 
 			// The first foreground submission provides the HitProxy snapshot
 			// used to plan the selective views. Subsequent samples reuse the plan.
 			SelectiveShareCandidates.Reset();
+			LensDistortion.BeginSample();
 			RenderPass(0);
+			LensDistortion.FinishForegroundSubmission();
 			if (!bSelectiveReadbackFailed)
 			{
 				EnsurePassPlan();
@@ -3886,9 +3727,13 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 #endif
 				return;
 			}
-			UpdateSelectiveRouting(InTimeData, Settings->GetWriteAllSamples());
+			if (bNeedsDelayedLookups)
+			{
+				FScopeLock Lock(&Combination->Mutex);
+				Combination->DelayedLookupsByFrame.FindOrAdd(InTimeData.OutputFrameNumber).Add(InTimeData.TemporalSampleIndex, HitProxyCache->Cache);
+			}
 			int32 NextGroup = 0;
-			for (const int32 PassIndex : CurrentRouting->DrawPasses)
+			for (const int32 PassIndex : PassPlan->RequiredPasses)
 			{
 				if (PassIndex != 0 && !SharedSelectivePasses.Contains(PassIndex))
 				{
@@ -3924,13 +3769,12 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				if (!InTimeData.bDiscardOutput && !bSelectiveReadbackFailed)
 				{
 					UE_LOG(LogMovieGraphCustomMask, Display,
-						TEXT("[CustomMaskPerf] Stage=FrameTransfer layer=%s camera=%s frame=%d readback=%s directReadbackSlots=%d copies=%d bytes=%lld equalGroupCopies=%d equalGroupRawBytes=%lld equalGroupSavedRawBytes=%lld heldBytesSaved=%lld sharedDrawsSaved=%d sharedCopiesSaved=%d submitStalls=%d maxSubmitWaitMs=%.3f submitWaitMs=%.3f finalTemporalSubmitWaitMs=%.3f hitProxyCheckMs=%.3f hitProxyPublishMs=%.3f lookupUpdates=%d targetUpdates=%d selectiveGroupMs=%.3f selectiveDraws=%d emptyRegionSamples=%d offscreenDrawsSaved=%d absentDrawsSaved=%d autoSkippedPassSamples=%d autoPrefixCopies=%d blockerDraws=0 projections=%d broadChecks=%d narrowChecks=%d projectMs=%.3f broadMs=%.3f narrowMs=%.3f"),
+						TEXT("[CustomMaskPerf] Stage=FrameTransfer layer=%s camera=%s frame=%d readback=%s directReadbackSlots=%d copies=%d bytes=%lld equalGroupCopies=%d equalGroupRawBytes=%lld equalGroupSavedRawBytes=%lld heldBytesSaved=%lld sharedDrawsSaved=%d sharedCopiesSaved=%d submitStalls=%d maxSubmitWaitMs=%.3f submitWaitMs=%.3f finalTemporalSubmitWaitMs=%.3f hitProxySignatureChecks=%d hitProxyCheckMs=%.3f hitProxyPublishMs=%.3f lookupUpdates=%d targetUpdates=%d selectiveGroupMs=%.3f selectiveDraws=%d emptyRegionSamples=%d offscreenDrawsSaved=%d absentDrawsSaved=%d blockerDraws=0 projections=%d broadChecks=%d narrowChecks=%d projectMs=%.3f broadMs=%.3f narrowMs=%.3f"),
 						*LayerData.LayerName, *LayerData.CameraName, HoldingFrame, bDirectReadback ? TEXT("direct") : TEXT("surfaceQueue"), bDirectReadback ? DirectReadbacks.GetSlotCount() : 0, TransferStats.Copies, TransferStats.Bytes,
 						TransferStats.EqualGroupCopies, TransferStats.EqualGroupRawBytes, TransferStats.EqualGroupSavedRawBytes,
 						TransferStats.HeldBytesSaved, TransferStats.SharedDrawsSaved, TransferStats.SharedCopiesSaved, TransferStats.SubmitStalls, TransferStats.MaxSubmitWaitMs,
 						TransferStats.SubmitWaitMs, TransferStats.SubmitWaitMs - WaitMsBeforeTemporal,
-						TransferStats.CheckMs, TransferStats.PublishMs, TransferStats.LookupUpdates, TransferStats.TargetUpdates, TransferStats.GroupMs, TransferStats.SelectiveDraws, TransferStats.EmptyRegionSamples, TransferStats.OffscreenDrawsSaved, TransferStats.AbsentDrawsSaved,
-						TransferStats.AutoSkippedPassSamples, TransferStats.AutoPrefixCopies,
+						TransferStats.SignatureChecks, TransferStats.CheckMs, TransferStats.PublishMs, TransferStats.LookupUpdates, TransferStats.TargetUpdates, TransferStats.GroupMs, TransferStats.SelectiveDraws, TransferStats.EmptyRegionSamples, TransferStats.OffscreenDrawsSaved, TransferStats.AbsentDrawsSaved,
 						TransferStats.Projections, TransferStats.BroadChecks, TransferStats.NarrowChecks,
 						bDetailedTiming ? TransferStats.ProjectMs : -1., bDetailedTiming ? TransferStats.BroadMs : -1.,
 						bDetailedTiming ? TransferStats.NarrowMs : -1.);
@@ -3952,7 +3796,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		{
 			if (!HitProxyCache->bBuilt)
 			{
-				RefreshHitProxyCache();
+				RefreshHitProxyCache(InSample.TraversalContext.Time);
 			}
 			if (bSelectiveReadbackFailed)
 			{
@@ -3970,21 +3814,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			}
 			if (!bDirectReadback)
 			{
-				const bool bBackground = GetMaskPassIndex(InSample.TraversalContext.RenderDataIdentifier.SubResourceName) == 1;
-				const auto Routing = bBackground ? GetSampleMapping(InSample.TraversalContext.Time).Routing : nullptr;
 				FMovieGraphDeferredPass::PostRendererSubmission(InSample, InTargetParams, InCanvas, InCameraInfo);
-				if (Routing)
-				{
-					// The engine surface queue owns readback and worker ordering on this
-					// backend. Submit the already letterboxed background to each logical
-					// accumulator that had a real Selective earlier in this frame.
-					for (const int32 Pass : Routing->BackgroundInputs)
-					{
-						const auto Sample = InSample.Copy();
-						Sample->TraversalContext.RenderDataIdentifier.SubResourceName = GetMaskPassName(Pass);
-						FMovieGraphImagePassBase::PostRendererSubmission(*Sample, InTargetParams, InCanvas, InCameraInfo);
-					}
-				}
 				return;
 			}
 
@@ -4298,15 +4128,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			}
 			if (Args->PassIndex == 1)
 			{
-				for (const int32 Pass : CurrentRouting->BackgroundInputs)
-				{
-					const auto Logical = Sample->Copy();
-					Logical->TraversalContext.RenderDataIdentifier.SubResourceName = GetMaskPassName(Pass);
-					// The full input belongs to both passes. Use the normal submission
-					// path to flush held samples and retain each pass's temporal storage.
-					if (!SubmitDirectReadback(Renderer, Logical, InCameraInfo, RenderTarget, {{}, TEXT("backgroundReuse")},
-						&FullRect, &Args->IdenticalConsumers, true)) { return false; }
-				}
 				AttachAbsentSelectiveSamples(Renderer, Sample, InCameraInfo, *Args);
 			}
 			if (Identical)
@@ -4330,12 +4151,12 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				Time.TemporalSampleCount > 256 || Background->bWriteSampleToDisk || Camera.TilingParams.TileCount != FIntPoint(1,1) ||
 				Background->OverlappedPad != FIntPoint::ZeroValue || Background->OverlappedOffset != FIntPoint::ZeroValue ||
 				Background->AccumulatorResolution != Background->BackbufferResolution) { return; }
-			for (const int32 Pass : CurrentRouting->DrawPasses)
+			for (const int32 Pass : PassPlan->RequiredPasses)
 			{
 				if (Pass < 2 || (Time.TemporalSampleIndex != 0 && !ActiveCoverage.Contains(Pass))) { continue; }
 				const auto& Selective = PassPlan->SelectivePasses[Pass - 2];
 				if (Selective.BitmapMasks.Num() != 1 || GetSelectiveTargetSets(Selective).ContainsByPredicate(
-					[](const auto* Set) { return !Set->IsEmpty(); }) || GetSelectedClearColorReason(Selective, *BackgroundArgs.CacheData)) { continue; }
+					[](const auto* Set) { return !Set->IsEmpty(); }) || HasSelectedClearColor(Selective, *BackgroundArgs.CacheData)) { continue; }
 
 				// No ID in this sample's immutable lookup can contribute target RGB.
 				// Use the BG readback only as a FIFO completion signal. Empty
@@ -4366,7 +4187,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		{
 			// The original design kept foreground, background and each Selective
 			// render target alive. The scratch plus held surfaces fit that footprint.
-			return FMath::Min(MaxHeldTargets, CurrentRouting->NumSelectiveDraws() + 1);
+			return FMath::Min(MaxHeldTargets, PassPlan->NumSelectivePasses + 1);
 		}
 
 		void SubmitHeldSamples(const TArray<TSharedPtr<FHeldReadback>>& Samples,
@@ -4552,6 +4373,11 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				return;
 			}
 			const FIntRect FullRect(FIntPoint::ZeroValue, RenderTargetSize);
+			if (CurrentPassIndex == 0 && (PassPlan ? PassPlan->NumSelectivePasses > 0 :
+				CompiledMasks->ContainsByPredicate([](const FCompiledCustomMask& Mask) { return Mask.bUseSelectivePass; })))
+			{
+				LensDistortion.ObserveForeground(*InOutFamily, *View);
+			}
 			if (CurrentPassIndex == 1 && InInitData.TimeData.TemporalSampleIndex == 0)
 			{
 				// A full reference pays for itself only if several small views
@@ -4559,12 +4385,12 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				DeferredHistoryFrame.Reset();
 				const int32 TemporalCount = SamplingParams.TemporalSampleCount;
 				constexpr int64 MaxReferencePixelsPerFrame = 64ll * 1024 * 1024;
-				if ((bReferenceDraws || !bAllowViewTargetReuse || TemporalCount > 256) && PassPlan && CurrentRouting->NumSelectiveDraws() > 1 && SamplingParams.SpatialSampleCount == 1 &&
+				if ((bReferenceDraws || !bAllowViewTargetReuse || TemporalCount > 256) && PassPlan && PassPlan->NumSelectivePasses > 1 && SamplingParams.SpatialSampleCount == 1 &&
 					TemporalCount > 1 && CountPixels(FullRect) <= MaxReferencePixelsPerFrame / (TemporalCount - 1) &&
 					!CheckSelectiveCropView(*InOutFamily, *View, InCameraInfo, FullRect, false))
 				{
 					int32 SmallPasses = 0;
-					for (int32 Pass : CurrentRouting->DrawPasses)
+					for (int32 Pass : PassPlan->RequiredPasses)
 					{
 						if (Pass >= 2)
 						{
@@ -4674,7 +4500,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			{
 				// Renderer modifiers can replace HitProxy IDs as a sample is rendered.
 				// The cache policy makes the accuracy-versus-scan-cost choice explicit.
-				RefreshHitProxyCache();
+				RefreshHitProxyCache(InSampleState.TraversalContext.Time);
 			}
 			// Publish the immutable plan before any accumulation task can
 			// finish, including single-sample foreground-only frames.
@@ -4712,30 +4538,21 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			}
 			// Normal submissions already have the correct immutable lookup on
 			// the game thread. A worker pins it directly, including held copies.
-			const auto& Context = InSampleState.TraversalContext;
-			const auto Mapping = GetSampleMapping(Context.Time);
-			Args->CacheData = Mapping.Lookup;
-			Args->PassIndex = GetMaskPassIndex(Context.RenderDataIdentifier.SubResourceName);
-			if (Args->PassIndex == 1 && Mapping.Routing)
+			Args->CacheData = HitProxyCache->Cache;
+			if (bNeedsDelayedLookups)
 			{
-				Args->BackgroundOnlyCount = Mapping.Routing->BackgroundOnlyCount;
-				if (!Mapping.Routing->PassesToSeed.IsEmpty())
+				const auto& Time = InSampleState.TraversalContext.Time;
+				FScopeLock Lock(&Combination->Mutex);
+				if (const auto* Frame = Combination->DelayedLookupsByFrame.Find(Time.OutputFrameNumber))
 				{
-					auto Prefix = MakeShared<FSelectiveBackgroundPrefix>();
-					auto Identifier = Context.RenderDataIdentifier;
-					Prefix->Targets = MoveTemp(Mapping.Routing->PassesToSeed);
-					for (auto& Activation : Prefix->Targets)
+					if (const auto* Snapshot = Frame->Find(Time.TemporalSampleIndex))
 					{
-						Identifier.SubResourceName = GetMaskPassName(Activation.Pass);
-						const auto Target = AccumulatorPool->GetAccumulatorInstance_GameThread<FCustomMaskAccumulator>(
-							Context.Time.OutputFrameNumber, Identifier);
-						// This logical pass has had no submissions yet in this frame.
-						Target->TaskPrereq = Prefix->Ready;
-						Activation.Accumulator = StaticCastSharedPtr<FCustomMaskAccumulator>(Target->Accumulator);
+						Args->CacheData = *Snapshot;
 					}
-					Args->BackgroundPrefix = MoveTemp(Prefix);
 				}
 			}
+			const FString& SubResource = InSampleState.TraversalContext.RenderDataIdentifier.SubResourceName;
+			Args->PassIndex = GetMaskPassIndex(SubResource);
 			Args->PassPlan = PassPlan;
 			Args->Combination = Combination;
 			return Args;
@@ -5064,7 +4881,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			{
 				return TEXT("renderMode");
 			}
-			return MayDistortHitProxies(Family) ? TEXT("lensDistortion") : nullptr;
+			return LensDistortion.IsApplied(Family, View) ? TEXT("lensDistortion") : nullptr;
 		}
 
 		FSelectiveMaskBounds ProjectSelectivePass(const int32 PassIndex, const FSceneView& View, const FIntRect& FullRect) const
@@ -5075,19 +4892,19 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				: FSelectiveMaskBounds{ {}, TEXT("sharedBitmaps") };
 		}
 
-		const TCHAR* GetSelectedClearColorReason(const FCustomMaskPassPlan::FSelectivePassPlan& Selective, const FCustomMaskHitProxyLookup& Cache) const
+		bool HasSelectedClearColor(const FCustomMaskPassPlan::FSelectivePassPlan& Selective, const FCustomMaskHitProxyLookup& Cache) const
 		{
 			// Use the same membership as bitmap extraction. An attribute-enabled
 			// preset may still use only base stencil IDs in this particular view.
 			const uint8* Table = Cache.Membership ? Cache.Membership->ChannelBits[Selective.MaskIndex].GetData()
 				: (*CompiledMasks)[Selective.MaskIndex].StencilChannelBits;
-			if (Table[Cache.Resolve(HitProxyColorToIndex(FColor::White))]) { return TEXT("whiteClearId"); }
-			return Table[Cache.Resolve(HitProxyColorToIndex(FColor::Black))] ? TEXT("blackClearId") : nullptr;
+			return Table[Cache.Resolve(HitProxyColorToIndex(FColor::White))] != 0 ||
+				Table[Cache.Resolve(HitProxyColorToIndex(FColor::Black))] != 0;
 		}
 
 		bool ShouldPlanSelectiveSharing(const FMovieGraphTimeStepData& Time) const
 		{
-			return !bReferenceDraws && bAllowViewTargetReuse && PassPlan && CurrentRouting->NumSelectiveDraws() > 1 && !Time.bDiscardOutput;
+			return !bReferenceDraws && bAllowViewTargetReuse && PassPlan && PassPlan->NumSelectivePasses > 1 && !Time.bDiscardOutput;
 		}
 
 		// At the first sample choose one accumulator for the shutter. A later
@@ -5096,7 +4913,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		{
 			return !bReferenceDraws && bAllowViewTargetReuse && !Time.bDiscardOutput &&
 				Time.TemporalSampleCount <= 256 && PassPlan->SelectivePasses[Pass-2].BitmapMasks.Num() == 1 &&
-				!GetSelectedClearColorReason(PassPlan->SelectivePasses[Pass-2], *HitProxyCache->Cache);
+				!HasSelectedClearColor(PassPlan->SelectivePasses[Pass-2], *HitProxyCache->Cache);
 		}
 
 		bool CanShareCoverage(int32 Pass, const FMovieGraphTimeStepData& Time, const FSelectiveMaskBounds& Shape) const
@@ -5148,7 +4965,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// Compare only the sorted additional IDs. TMap confirms full equality
 			// after hashing, and the groups expire before the next cache refresh.
 			TMap<TArray<uint32>, int32> Groups;
-			for (const int32 Pass : CurrentRouting->DrawPasses)
+			for (const int32 Pass : PassPlan->RequiredPasses)
 			{
 				if (Pass < 2) { continue; }
 				TSet<FPrimitiveComponentId> Targets;
@@ -5181,7 +4998,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			}
 			PlanShapes.SetNum(PassPlan->SelectivePasses.Num());
 			TArray<FSelectiveMaskCandidate, TInlineAllocator<16>> Candidates;
-			for (const int32 PassIndex : CurrentRouting->DrawPasses)
+			for (const int32 PassIndex : PassPlan->RequiredPasses)
 			{
 				if (PassIndex < 2 || Equivalent.Contains(PassIndex)) { continue; }
 				if (Time.TemporalSampleIndex > 0 && !ActiveCoverage.Contains(PassIndex)) { continue; }
@@ -5315,7 +5132,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				{
 					History.Failure = CurrentBounds.Failure;
 				}
-				else if (GetSelectedClearColorReason(Selective, *Args.CacheData))
+				else if (HasSelectedClearColor(Selective, *Args.CacheData))
 				{
 					// Clear colors can occur outside every projected object.
 					History.Failure = TEXT("targetClearColor");
@@ -5398,16 +5215,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			SelectiveReadbackHistory.Remove(PassIndex);
 			Args.SelectiveOutputRect = Result;
 			OutCopyRect = CopyRect;
-		}
-
-		static bool MayDistortHitProxies(const FSceneViewFamily& Family)
-		{
-			// UE's HitProxy copy can remap pixels through a lens LUT on the
-			// render thread. A linear projection bound only works without it.
-			static const IConsoleVariable* PaniniD =
-				IConsoleManager::Get().FindConsoleVariable(TEXT("r.LensDistortion.Panini.D"));
-			return (Family.EngineShowFlags.LensDistortion && PaniniD && PaniniD->GetFloat() > 0.01f) ||
-				FModuleManager::Get().IsModuleLoaded(TEXT("CameraCalibrationCore"));
 		}
 
 		// Direct readback is D3D12 BGRA8. Estimate padded staging rows for planning;
@@ -5599,75 +5406,19 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			}
 		}
 
-		void UpdateSelectiveRouting(const FMovieGraphTimeStepData& Time, bool bWriteSamples)
+		void RefreshHitProxyCache(const FMovieGraphTimeStepData& Time) const
 		{
-			const bool bHasEarlierSamples = !Time.bDiscardOutput && Time.TemporalSampleIndex > 0 &&
-				SelectiveFrame == Time.OutputFrameNumber;
-			if (!bHasEarlierSamples) { StartedSelectivePasses.Reset(); }
-			if (Time.bDiscardOutput) { SelectiveFrame.Reset(); }
-			else { SelectiveFrame = Time.OutputFrameNumber; }
-
-			auto Routing = MakeShared<FSelectiveSampleRouting>();
-			for (const int32 Pass : PassPlan->RequiredPasses)
+			const bool bEverySample = CacheUpdateMode == EMovieGraphCustomMaskCacheUpdateMode::EverySample;
+			if (!bEverySample && !HitProxyCache->Registry.HasChanged(Time, TransferStats.SignatureChecks, TransferStats.CheckMs))
 			{
-				if (Pass < 2) { Routing->DrawPasses.Add(Pass); continue; }
-				const auto& Selective = PassPlan->SelectivePasses[Pass - 2];
-				const TCHAR* Reason = nullptr;
-				if (HitProxyCache->MaskNeedsSelective[Selective.MaskIndex]) { Reason = TEXT("targetMaterial"); }
-				else if (HitProxyCache->bHasAlwaysSelectableTranslucency) { Reason = TEXT("alwaysSelectableTranslucency"); }
-				else if (bReferenceDraws || bWriteSamples || Time.bDiscardOutput) { Reason = TEXT("forcedSample"); }
-				else { Reason = GetSelectedClearColorReason(Selective, *HitProxyCache->Cache); }
-				if (Reason)
-				{
-					Routing->DrawPasses.Add(Pass);
-					bool bAlreadyStarted = false;
-					StartedSelectivePasses.Add(Pass, &bAlreadyStarted);
-					if (!bAlreadyStarted && bHasEarlierSamples) { Routing->PassesToSeed.Add({Pass, Reason, nullptr}); }
-				}
-				else if (StartedSelectivePasses.Contains(Pass))
-				{
-					// This frame already contains independent samples. Feed its
-					// existing accumulator the opaque input at this sample's jitter.
-					Routing->BackgroundInputs.Add(Pass);
-				}
-				else
-				{
-					++Routing->BackgroundOnlyCount;
-				}
+				HitProxyCache->bBuilt = true;
+				return;
 			}
-			if (!CurrentRouting || CurrentRouting->DrawPasses != Routing->DrawPasses) { EquivalentRevision = 0; }
-			if (!Time.bDiscardOutput)
-			{
-				TransferStats.AutoSkippedPassSamples += Routing->BackgroundOnlyCount + Routing->BackgroundInputs.Num();
-				TransferStats.AutoPrefixCopies += Routing->PassesToSeed.Num();
-			}
-			CurrentRouting = MoveTemp(Routing);
-			if (bNeedsDelayedLookups)
-			{
-				FScopeLock Lock(&Combination->Mutex);
-				Combination->DelayedSamplesByFrame.FindOrAdd(Time.OutputFrameNumber).Add(Time.TemporalSampleIndex,
-					FCustomMaskSampleMapping{HitProxyCache->Cache, CurrentRouting});
-			}
-		}
-
-		FCustomMaskSampleMapping GetSampleMapping(const FMovieGraphTimeStepData& Time) const
-		{
-			if (bNeedsDelayedLookups)
-			{
-				FScopeLock Lock(&Combination->Mutex);
-				if (const auto* Frame = Combination->DelayedSamplesByFrame.Find(Time.OutputFrameNumber))
-				{
-					if (const auto* Mapping = Frame->Find(Time.TemporalSampleIndex)) { return *Mapping; }
-				}
-			}
-			return {HitProxyCache->Cache, CurrentRouting};
-		}
-
-		void RefreshHitProxyCache() const
-		{
+			// Stable registries keep their dictionary, even when it is large.
+			if (bResetSelectionDictionary) { HitProxyCache->ResetSelectionIds(); }
 			HitProxyCache->UpdateFromHitProxies(
 				MakeArrayView(*CompiledMasks), bUseAttributeSelectors,
-				bResetSelectionDictionary || CacheUpdateMode == EMovieGraphCustomMaskCacheUpdateMode::EverySample,
+				bResetSelectionDictionary || bEverySample,
 				TransferStats.CheckMs, TransferStats.PublishMs, TransferStats.LookupUpdates, TransferStats.TargetUpdates);
 			if (HitProxyCache->bSelectionOverflow)
 			{
@@ -5715,6 +5466,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				Plan->ForegroundBitmaps.AddMask(MaskIndex, MaskIndex);
 				if (!Mask.bIncludeBehindTranslucency) { continue; }
 				Plan->BackgroundBitmaps.AddMask(MaskIndex, MaskIndex, true);
+				if (!Mask.bUseSelectivePass) { continue; }
 				++RequestedSelectiveCount;
 
 				FCustomMaskPassPlan::FSelectivePassPlan NewPass;
@@ -5782,6 +5534,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				}
 			}
 			const int32 UniqueSelectiveCount = Plan->RequiredPasses.Num() - FirstSelective;
+			Plan->NumSelectivePasses = UniqueSelectiveCount;
 			UE_LOG(LogMovieGraphCustomMask, Display,
 				TEXT("[CustomMaskPerf] Stage=SelectivePlan layer=%s camera=%s requestedSelective=%d uniqueSelective=%d savedPerSubframe=%d planCpuMs=%.3f masks=%d foregroundBitmaps=%d backgroundBitmaps=%d"),
 				*LayerData.LayerName, *LayerData.CameraName, RequestedSelectiveCount, UniqueSelectiveCount,
@@ -5805,9 +5558,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		bool bUseAttributeSelectors = false;
 		bool bResetSelectionDictionary = false;
 		TOptional<int32> SelectionFrame;
-		TOptional<int32> SelectiveFrame;
-		TSet<int32> StartedSelectivePasses;
-		TSharedPtr<FSelectiveSampleRouting> CurrentRouting;
 		bool bDirectReadback = false;
 		bool bNeedsDelayedLookups = false;
 		mutable bool bUsedDirectReadback = false;
@@ -5866,9 +5616,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			int32 SharedDrawsSaved = 0;
 			int32 SharedCopiesSaved = 0;
 			double CheckMs = 0, PublishMs = 0, GroupMs = 0, ProjectMs = 0, BroadMs = 0, NarrowMs = 0;
-			int32 AutoSkippedPassSamples = 0, AutoPrefixCopies = 0;
 			int32 Projections = 0, BroadChecks = 0, NarrowChecks = 0;
-			int32 LookupUpdates = 0, TargetUpdates = 0, SelectiveDraws = 0;
+			int32 SignatureChecks = 0, LookupUpdates = 0, TargetUpdates = 0, SelectiveDraws = 0;
 			double SubmitWaitMs = 0.0;
 		};
 		mutable FFrameTransferStats TransferStats;
@@ -5887,6 +5636,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		mutable bool bVideoMemoryAdapterQueried = false;
 #endif
 		int32 CurrentPassIndex = 0;
+		mutable FCustomMaskLensDistortion LensDistortion;
 		mutable TSharedPtr<const FCustomMaskPassPlan> PassPlan;
 		TSharedPtr<FCustomMaskAccumulationArgs::FMaskCombinationState,
 			ESPMode::ThreadSafe> Combination;

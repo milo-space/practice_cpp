@@ -2,155 +2,16 @@
 
 #pragma once
 
-#include "Graph/Nodes/MovieGraphImagePassBaseNode.h"
+#include "Graph/MovieGraphCustomMaskGPUNode.h"
 #include "MovieGraphCustomMaskNode.generated.h"
-
-class UMaterialInterface;
-
-namespace UE::MovieGraph::DefaultRenderer { struct FCameraInfo; }
-namespace UE::MovieGraph { struct FMovieGraphSampleState; }
-class UMovieGraphDefaultRenderer;
-
-namespace UE::MoviePipelineExtensions::Private
-{
-	/** Per camera/layer. Shared by both mask passes, independent of the Beauty view. */
-	struct FCustomMaskRenderGeometry
-	{
-		void Prepare(const FMovieGraphTimeStepData& Time, const UMovieGraphImagePassBaseNode& Settings,
-			const UMovieGraphDefaultRenderer& Renderer, int32 CameraIndex);
-		void ApplyToCamera(MovieGraph::DefaultRenderer::FCameraInfo& Camera, FIntPoint GraphBackbuffer) const;
-		void ApplyToSample(MovieGraph::FMovieGraphSampleState& Sample) const;
-
-		bool UsesAperture() const { return bUseCameraOverscan.IsSet() && !bUseCameraOverscan.GetValue(); }
-		float ApertureFOV = 0.f;
-		FIntPoint FullSize = FIntPoint::ZeroValue;
-		FIntPoint BackbufferSize = FIntPoint::ZeroValue;
-	private:
-		TOptional<bool> bUseCameraOverscan;
-		FIntPoint TileSize = FIntPoint::ZeroValue;
-		FIntPoint TilePad = FIntPoint::ZeroValue;
-		mutable bool bLoggedGeometry = false;
-	};
-}
 
 UENUM(BlueprintType)
 enum class EMovieGraphCustomMaskCacheUpdateMode : uint8
 {
 	/** Refresh scene and material lookup data after each rendered sample. */
 	EverySample UMETA(DisplayName = "Every Sample"),
-	/** Automatically publish a new lookup when the scene bindings change. Keep the serialized name for existing presets. */
+	/** Check HitProxy pointers and IDs once per output frame. Keep the serialized name for existing presets. */
 	OncePerRenderJob UMETA(DisplayName = "On Mapping Change")
-};
-
-/** Stencil ID expressions for the three output channels. */
-USTRUCT(BlueprintType)
-struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskStencilIds
-{
-	GENERATED_BODY()
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stencil IDs", DisplayName = "R", meta = (ToolTip = "Comma-separated IDs and inclusive ranges, for example: 1,2,5,10-50"))
-	FString Red;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stencil IDs", DisplayName = "G", meta = (ToolTip = "Comma-separated IDs and inclusive ranges, for example: 1,2,5,10-50"))
-	FString Green;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stencil IDs", DisplayName = "B", meta = (ToolTip = "Comma-separated IDs and inclusive ranges, for example: 1,2,5,10-50"))
-	FString Blue;
-};
-
-/** Material assets to match against the material in the HitProxy's section. */
-USTRUCT(BlueprintType)
-struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskMaterials
-{
-	GENERATED_BODY()
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Materials", DisplayName = "R")
-	TArray<TSoftObjectPtr<UMaterialInterface>> Red;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Materials", DisplayName = "G")
-	TArray<TSoftObjectPtr<UMaterialInterface>> Green;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Materials", DisplayName = "B")
-	TArray<TSoftObjectPtr<UMaterialInterface>> Blue;
-};
-
-/** Actor or component tag patterns. They use the same syntax and RGB layout. */
-USTRUCT(BlueprintType)
-struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskTags
-{
-	GENERATED_BODY()
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tags", DisplayName = "R", meta = (MultiLine = true, ToolTip = "One tag per line. * matches zero or more characters."))
-	FString Red;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tags", DisplayName = "G", meta = (MultiLine = true, ToolTip = "One tag per line. * matches zero or more characters."))
-	FString Green;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tags", DisplayName = "B", meta = (MultiLine = true, ToolTip = "One tag per line. * matches zero or more characters."))
-	FString Blue;
-};
-
-/**
- * Defines one packed RGB mask output. Each channel includes any HitProxy
- * matching any enabled selector.
- */
-USTRUCT(BlueprintType)
-struct MOVIERENDERPIPELINEEXTENSIONS_API
-	FMovieGraphCustomMaskDefinition
-{
-	GENERATED_BODY()
-
-	/** Unique name used as the render pass sub-resource and filename token. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
-	FString MaskName = TEXT("Mask");
-
-	/** Include the registered target even when its visible material is translucent. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
-	bool bIncludeTranslucentObjects = true;
-
-	/** Add targets behind translucent surfaces to RGB. A selective draw is used automatically when a target may be translucent. Alpha uses foreground coverage. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
-	bool bIncludeBehindTranslucency = false;
-
-	// Each enable flag lives next to its struct so UE displays it in the
-	// struct's header, like the Masks override. The compiler also checks
-	// these flags so disabled selectors can retain their values in presets.
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
-	bool bEnableStencilIds = true;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Custom Stencil ID", meta = (EditCondition = "bEnableStencilIds"))
-	FMovieGraphCustomMaskStencilIds StencilIds;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
-	bool bEnableMaterials = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Material", meta = (EditCondition = "bEnableMaterials"))
-	FMovieGraphCustomMaskMaterials Materials;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
-	bool bEnableActorTags = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Actor Tag", meta = (EditCondition = "bEnableActorTags"))
-	FMovieGraphCustomMaskTags ActorTags;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
-	bool bEnableComponentTags = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Component Tag", meta = (EditCondition = "bEnableComponentTags"))
-	FMovieGraphCustomMaskTags ComponentTags;
-};
-
-/**
- * A struct-valued MRG variable can carry the entire array. UE 5.7's
- * Promote to Variable action strips the container type from an array pin.
- */
-USTRUCT(BlueprintType)
-struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskList
-{
-	GENERATED_BODY()
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Masks", meta = (TitleProperty = "MaskName"))
-	TArray<FMovieGraphCustomMaskDefinition> Masks;
 };
 
 /**
@@ -270,8 +131,8 @@ public:
 	bool bSkipRenderingDuringWarmUp = true;
 
 	/**
-	 * On Mapping Change validates rendered samples and reuses unchanged mappings.
-	 * Every Sample forces reconstruction for reference comparisons.
+	 * On Mapping Change checks HitProxy pointers and IDs once per output frame and reuses unchanged bindings.
+	 * Use Every Sample for animated stencil, material or tag values, or when HitProxy IDs change within a frame.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (EditCondition = "bOverride_CacheUpdateMode"))
 	EMovieGraphCustomMaskCacheUpdateMode CacheUpdateMode = EMovieGraphCustomMaskCacheUpdateMode::OncePerRenderJob;

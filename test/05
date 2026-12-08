@@ -1,5 +1,131 @@
+// Movie Graph Custom Mask GPU programs. Each entry point is compiled separately.
+#if VERTEXSHADER
+#include "/Engine/Private/HitProxyVertexShader.usf"
+
+void SectionVS(FVertexFactoryInput Input, out float4 Position : SV_Position
+#if USE_GLOBAL_CLIP_PLANE
+	, out float ClipDistance : SV_ClipDistance
+#endif
+)
+{
+	FHitProxyVSOutput Vertex;
+	Main(Input, Vertex
+#if USE_GLOBAL_CLIP_PLANE
+		, ClipDistance
+#endif
+	);
+	Position = Vertex.Position;
+}
+#elif PIXELSHADER
+#include "/Engine/Private/Common.ush"
+
+int4 SectionRect;
+uint2 SectionLayout;
+
+// The hardware opaque depth test runs before UAV writes. No depth, stencil
+// or HitProxy color is changed. All addresses belong to this draw's section.
+[earlydepthstencil]
+void SectionPS(float4 Position : SV_Position)
+{
+	int2 P = int2(Position.xy) - SectionRect.xy;
+	if (any(P < 0) || any(P >= SectionRect.zw)) return;
+	bool StoreDepth = SectionLayout.y != 0;
+	uint Stride = StoreDepth ? SectionRect.z : (SectionRect.z + 31) / 32;
+	uint Word = SectionLayout.x + P.y * Stride + (StoreDepth ? P.x : P.x / 32);
+	if (StoreDepth)
+		InterlockedMax(CustomMaskSections.Depths[uint2(Word % CustomMaskSections.DepthWidth, Word / CustomMaskSections.DepthWidth)], max(1u, asuint(Position.z)));
+	else
+		InterlockedOr(CustomMaskSections.Words[uint2(Word % CustomMaskSections.PacketWidth, Word / CustomMaskSections.PacketWidth)], 1u << (P.x & 31));
+}
+#elif COMPUTESHADER
 #include "/Engine/Public/Platform.ush"
 
+#if defined(CUSTOM_MASK_SECTION_RANKS)
+int4 Bounds;
+uint4 Layout;
+uint4 Neighbors;
+StructuredBuffer<uint4> Descriptors;
+Texture2D<uint> Depths;
+RWTexture2D<uint> Packed;
+
+uint LoadDepth(uint Word)
+{
+	return Depths.Load(int3(Word % Layout.w, Word / Layout.w, 0));
+}
+
+[numthreads(8, 8, 1)]
+void PackSectionRanksCS(uint2 Tid : SV_DispatchThreadID)
+{
+	uint Lanes = 32 / Layout.z;
+	uint Stride = (uint(Bounds.z) + Lanes - 1) / Lanes;
+	if (Tid.x >= Stride || Tid.y >= uint(Bounds.w)) return;
+	uint Result = 0;
+	for (uint I = 0; I < Lanes && Tid.x * Lanes + I < uint(Bounds.z); ++I)
+	{
+		uint X = Tid.x * Lanes + I;
+		uint Z = LoadDepth(Layout.x + Tid.y * Bounds.z + X);
+		if (Z == 0) continue;
+		uint Rank = 1;
+		int2 Pixel = Bounds.xy + int2(X, Tid.y);
+		for (uint J = 0; J < Neighbors.y; ++J)
+		{
+			int4 Other = int4(Descriptors[Neighbors.x + 2 * J]);
+			int2 P = Pixel - Other.xy;
+			if (any(P < 0) || any(P >= Other.zw)) continue;
+			uint2 Meta = Descriptors[Neighbors.x + 2 * J + 1].xy;
+			uint OtherZ = LoadDepth(Meta.x + P.y * Other.z + P.x);
+			Rank += OtherZ != 0 && (OtherZ < Z || (OtherZ == Z && Meta.y < Neighbors.z)) ? 1 : 0;
+		}
+		Result |= Rank << (I * Layout.z);
+	}
+	uint Word = Layout.y + Tid.y * Stride + Tid.x;
+	Packed[uint2(Word % Neighbors.w, Word / Neighbors.w)] = Result;
+}
+
+#elif defined(CUSTOM_MASK_COVERAGE_BATCH)
+Texture2D<uint> GroupPacket;
+RWTexture2D<uint> BatchPacket;
+RWStructuredBuffer<uint> Cursor;
+RWBuffer<uint> AppendDispatch;
+uint4 BatchLayout; // row width, group index, group count, group capacity (words)
+uint BatchWordCapacity;
+void WriteWord(uint I, uint V) { BatchPacket[uint2(I%BatchLayout.x,I/BatchLayout.x)] = V; }
+uint ReadWord(uint I) { return GroupPacket.Load(int3(I%BatchLayout.x,I/BatchLayout.x,0)); }
+
+[numthreads(1,1,1)]
+void ReserveGroupCS(uint3 Tid : SV_DispatchThreadID)
+{
+	uint Words=ReadWord(0)+2;
+	uint Base=Cursor[0];
+	WriteWord(2+BatchLayout.y,Words);
+	Cursor[1]=2+BatchLayout.z+Base;
+	Cursor[0]=Base+Words;
+	// Dispatch only the rows actually present in the compact packet.
+	uint Available = BatchWordCapacity - min(BatchWordCapacity, Cursor[1]);
+	uint Count = min(Words, Available);
+	AppendDispatch[0] = (BatchLayout.x + 63) / 64;
+	AppendDispatch[1] = max(1u, (Count + BatchLayout.x - 1) / BatchLayout.x);
+	AppendDispatch[2] = 1;
+	AppendDispatch[4] = Words > Available ? 1u : 0u;
+	AppendDispatch[5] = 0u;
+	if (BatchLayout.y+1==BatchLayout.z)
+	{
+		WriteWord(0,BatchLayout.z+Base+Words);
+		WriteWord(1,2);
+	}
+}
+
+[numthreads(64,1,1)]
+void AppendGroupCS(uint2 P : SV_DispatchThreadID)
+{
+	if (P.x>=BatchLayout.x) return;
+	uint I=P.y*BatchLayout.x+P.x;
+	uint Dest = Cursor[1] + I;
+	if (Dest < BatchWordCapacity && I < ReadWord(0)+2 && I < BatchLayout.w) WriteWord(Dest, ReadWord(I));
+}
+
+#else // HitProxy IDs or reduced coverage
+#if !defined(CUSTOM_MASK_REDUCED_COVERAGE)
 #ifndef BATCH_REGIONS
 #define BATCH_REGIONS 0
 #endif
@@ -108,6 +234,574 @@ uint GetSelection(uint key)
 	return MissingId;
 }
 
+// Each 32x8 tile owns two header words. Only mixed tiles allocate payload:
+// eight selector words for two IDs, otherwise the original 8/16-bit codes.
+// Edge texels are replicated solely for encoding the last partial tile.
+groupshared uint TileLow, TileHigh, HasThird, TileOffset;
+groupshared uint SelectorNibbles[64];
+
+[numthreads(8, 8, 1)]
+void EncodeCoverageTilesCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+	if (lane == 0) { TileLow = 65535; TileHigh = 0; HasThird = 0; TileOffset = 0; }
+	GroupMemoryBarrierWithGroupSync();
+	uint4 ids;
+	[unroll] for (uint i = 0; i < 4; ++i)
+	{
+		uint2 p = min(group.xy * uint2(32,8) + uint2(local.x * 4 + i,local.y), uint2(SourceSize)-1);
+		uint3 rgb = uint3(round(ProxyIds.Load(int3(SourceMin + int2(p),0)).rgb * 255));
+		ids[i] = GetSelection((rgb.r << 16) | (rgb.g << 8) | rgb.b);
+	}
+	InterlockedMin(TileLow, min(min(ids.x,ids.y),min(ids.z,ids.w)));
+	InterlockedMax(TileHigh, max(max(ids.x,ids.y),max(ids.z,ids.w)));
+	GroupMemoryBarrierWithGroupSync();
+	if (any((ids != TileLow) & (ids != TileHigh))) { InterlockedOr(HasThird,1); }
+	SelectorNibbles[lane] = uint(ids.x != TileLow) | (uint(ids.y != TileLow) << 1) |
+		(uint(ids.z != TileLow) << 2) | (uint(ids.w != TileLow) << 3);
+	GroupMemoryBarrierWithGroupSync();
+	uint2 grid = (uint2(SourceSize) + uint2(31,7)) / uint2(32,8);
+	uint mode = HasThird ? 2 : uint(TileHigh != TileLow);
+	if (lane == 0)
+	{
+		uint count = mode == 2 ? 8 * BitsPerId : (mode == 1 ? 8 : 0);
+		if (count != 0) { InterlockedAdd(PacketWords[uint2(0,0)], count, TileOffset); }
+		uint h = 1 + 2 * (group.x + group.y * grid.x);
+		StoreWord(h,TileLow | (TileHigh << 16));
+		StoreWord(h+1,(mode << 30) | TileOffset);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	uint base = 1 + 2 * grid.x * grid.y + TileOffset;
+	if (mode == 1 && local.x == 0)
+	{
+		uint word = 0;
+		[unroll] for (uint i = 0; i < 8; ++i) { word |= SelectorNibbles[lane+i] << (4*i); }
+		StoreWord(base+local.y,word);
+	}
+	if (mode == 2)
+	{
+		if (BitsPerId == 8) { StoreWord(base+lane,ids.x | (ids.y<<8) | (ids.z<<16) | (ids.w<<24)); }
+		else { StoreWord(base+2*lane,ids.x | (ids.y<<16)); StoreWord(base+2*lane+1,ids.z | (ids.w<<16)); }
+	}
+}
+
+// Each history plane is a shared packed palette image followed by one
+// uniform-code hint per 32x8 tile. No mask owns a full-size color surface.
+RWStructuredBuffer<uint> CaptureIds;
+uint PlaneOffset;
+groupshared uint CaptureCodes[256];
+
+[numthreads(8,8,1)]
+void CaptureSSAAIdsCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+	uint columns = (SourceSize.x + 31) / 32;
+	uint stride = columns * BitsPerId;
+	uint2 origin = group.xy * uint2(32,8);
+	if (lane == 0) { TileLow = 65535; TileHigh = 0; }
+	GroupMemoryBarrierWithGroupSync();
+	uint previousKey = 0xffffffffu, code = 0;
+	[unroll] for (uint i = 0; i < 4; ++i)
+	{
+		uint2 p = min(origin + uint2(local.x*4+i,local.y), uint2(SourceSize)-1);
+		uint3 c = uint3(round(ProxyIds.Load(int3(p,0)).rgb*255));
+		uint key = (c.r<<16) | (c.g<<8) | c.b;
+		if (key != previousKey) { code = GetSelection(key); previousKey = key; }
+		CaptureCodes[lane*4+i] = code;
+		InterlockedMin(TileLow,code);
+		InterlockedMax(TileHigh,code);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	uint y = origin.y+local.y;
+	if (local.x < BitsPerId && y < uint(SourceSize.y))
+	{
+		// Each aligned group of 32 pixels occupies exactly BitsPerId words.
+		// Include a code crossing either word boundary, including e.g. 5-bit palettes.
+		uint startBit = local.x*32, first = startBit/BitsPerId;
+		uint word = CaptureCodes[local.y*32+first] >> (startBit%BitsPerId);
+		for (uint i=first+1; i*BitsPerId < startBit+32; ++i)
+		{
+			word |= CaptureCodes[local.y*32+i] << (i*BitsPerId-startBit);
+		}
+		CaptureIds[PlaneOffset+y*stride+group.x*BitsPerId+local.x] = word;
+	}
+	if (!lane) { CaptureIds[PlaneOffset+stride*SourceSize.y+group.y*((SourceSize.x+31)/32)+group.x] =
+		TileLow == TileHigh ? TileLow : 0xffffffffu; }
+}
+
+StructuredBuffer<uint> HistoryIds;
+StructuredBuffer<float4> SampleInfo;
+StructuredBuffer<uint> Channels;
+uint TemporalCount;
+uint PassCount;
+uint PlaneWords;
+uint IncludeBehind;
+uint StoredChannels;
+uint ChannelSources;
+groupshared uint UniformCodes[64];
+groupshared uint MixedRegion;
+groupshared float4 SourceColors[484]; // 16x16 source region plus the six Mitchell halo texels.
+groupshared float4 Horizontal[176];
+groupshared uint FinalColors[64];
+
+uint ReadCode(uint plane, int2 p)
+{
+	uint columns = (SourceSize.x+31)/32;
+	uint bit = (uint(p.x)%32)*BitsPerId, shift = bit%32;
+	uint address = plane*PlaneWords + (p.y*columns+p.x/32)*BitsPerId + bit/32;
+	uint word = HistoryIds[address] >> shift;
+	if (shift+BitsPerId > 32) { word |= HistoryIds[address+1] << (32-shift); }
+	return word & ((1u<<BitsPerId)-1);
+}
+
+float4 ReadMembership(uint code, uint pass)
+{
+	uint bits = (Channels[code] >> (pass*4)) & 7;
+	return float4(bits&1,(bits>>1)&1,(bits>>2)&1,uint(bits!=0));
+}
+#endif
+
+// Shared transfer tables follow the ID resources to preserve their compiled binding order.
+// Byte transfer tables from public-domain stb_image_resize2, as used by
+// UE 5.7 ImageCore. Its byte encoder differs at several sRGB rounding thresholds
+// from evaluating the continuous transfer function and rounding afterwards.
+static const float MaskByteToLinear[256] = {
+	0.000000f, 0.000304f, 0.000607f, 0.000911f, 0.001214f, 0.001518f, 0.001821f, 0.002125f,
+	0.002428f, 0.002732f, 0.003035f, 0.003347f, 0.003677f, 0.004025f, 0.004391f, 0.004777f,
+	0.005182f, 0.005605f, 0.006049f, 0.006512f, 0.006995f, 0.007499f, 0.008023f, 0.008568f,
+	0.009134f, 0.009721f, 0.010330f, 0.010960f, 0.011612f, 0.012286f, 0.012983f, 0.013702f,
+	0.014444f, 0.015209f, 0.015996f, 0.016807f, 0.017642f, 0.018500f, 0.019382f, 0.020289f,
+	0.021219f, 0.022174f, 0.023153f, 0.024158f, 0.025187f, 0.026241f, 0.027321f, 0.028426f,
+	0.029557f, 0.030713f, 0.031896f, 0.033105f, 0.034340f, 0.035601f, 0.036889f, 0.038204f,
+	0.039546f, 0.040915f, 0.042311f, 0.043735f, 0.045186f, 0.046665f, 0.048172f, 0.049707f,
+	0.051269f, 0.052861f, 0.054480f, 0.056128f, 0.057805f, 0.059511f, 0.061246f, 0.063010f,
+	0.064803f, 0.066626f, 0.068478f, 0.070360f, 0.072272f, 0.074214f, 0.076185f, 0.078187f,
+	0.080220f, 0.082283f, 0.084376f, 0.086500f, 0.088656f, 0.090842f, 0.093059f, 0.095307f,
+	0.097587f, 0.099899f, 0.102242f, 0.104616f, 0.107023f, 0.109462f, 0.111932f, 0.114435f,
+	0.116971f, 0.119538f, 0.122139f, 0.124772f, 0.127438f, 0.130136f, 0.132868f, 0.135633f,
+	0.138432f, 0.141263f, 0.144128f, 0.147027f, 0.149960f, 0.152926f, 0.155926f, 0.158961f,
+	0.162029f, 0.165132f, 0.168269f, 0.171441f, 0.174647f, 0.177888f, 0.181164f, 0.184475f,
+	0.187821f, 0.191202f, 0.194618f, 0.198069f, 0.201556f, 0.205079f, 0.208637f, 0.212231f,
+	0.215861f, 0.219526f, 0.223228f, 0.226966f, 0.230740f, 0.234551f, 0.238398f, 0.242281f,
+	0.246201f, 0.250158f, 0.254152f, 0.258183f, 0.262251f, 0.266356f, 0.270498f, 0.274677f,
+	0.278894f, 0.283149f, 0.287441f, 0.291771f, 0.296138f, 0.300544f, 0.304987f, 0.309469f,
+	0.313989f, 0.318547f, 0.323143f, 0.327778f, 0.332452f, 0.337164f, 0.341914f, 0.346704f,
+	0.351533f, 0.356400f, 0.361307f, 0.366253f, 0.371238f, 0.376262f, 0.381326f, 0.386430f,
+	0.391573f, 0.396755f, 0.401978f, 0.407240f, 0.412543f, 0.417885f, 0.423268f, 0.428691f,
+	0.434154f, 0.439657f, 0.445201f, 0.450786f, 0.456411f, 0.462077f, 0.467784f, 0.473532f,
+	0.479320f, 0.485150f, 0.491021f, 0.496933f, 0.502887f, 0.508881f, 0.514918f, 0.520996f,
+	0.527115f, 0.533276f, 0.539480f, 0.545725f, 0.552011f, 0.558340f, 0.564712f, 0.571125f,
+	0.577581f, 0.584078f, 0.590619f, 0.597202f, 0.603827f, 0.610496f, 0.617207f, 0.623960f,
+	0.630757f, 0.637597f, 0.644480f, 0.651406f, 0.658375f, 0.665387f, 0.672443f, 0.679543f,
+	0.686685f, 0.693872f, 0.701102f, 0.708376f, 0.715694f, 0.723055f, 0.730461f, 0.737911f,
+	0.745404f, 0.752942f, 0.760525f, 0.768151f, 0.775822f, 0.783538f, 0.791298f, 0.799103f,
+	0.806952f, 0.814847f, 0.822786f, 0.830770f, 0.838799f, 0.846873f, 0.854993f, 0.863157f,
+	0.871367f, 0.879622f, 0.887923f, 0.896269f, 0.904661f, 0.913099f, 0.921582f, 0.930111f,
+	0.938686f, 0.947307f, 0.955974f, 0.964686f, 0.973445f, 0.982251f, 0.991102f, 1.0f,
+};
+static const uint MaskLinearToByte[104] = {
+	0x0073000d, 0x007a000d, 0x0080000d, 0x0087000d, 0x008d000d, 0x0094000d, 0x009a000d, 0x00a1000d,
+	0x00a7001a, 0x00b4001a, 0x00c1001a, 0x00ce001a, 0x00da001a, 0x00e7001a, 0x00f4001a, 0x0101001a,
+	0x010e0033, 0x01280033, 0x01410033, 0x015b0033, 0x01750033, 0x018f0033, 0x01a80033, 0x01c20033,
+	0x01dc0067, 0x020f0067, 0x02430067, 0x02760067, 0x02aa0067, 0x02dd0067, 0x03110067, 0x03440067,
+	0x037800ce, 0x03df00ce, 0x044600ce, 0x04ad00ce, 0x051400ce, 0x057b00c5, 0x05dd00bc, 0x063b00b5,
+	0x06970158, 0x07420142, 0x07e30130, 0x087b0120, 0x090b0112, 0x09940106, 0x0a1700fc, 0x0a9500f2,
+	0x0b0f01cb, 0x0bf401ae, 0x0ccb0195, 0x0d950180, 0x0e56016e, 0x0f0d015e, 0x0fbc0150, 0x10630143,
+	0x11070264, 0x1238023e, 0x1357021d, 0x14660201, 0x156601e9, 0x165a01d3, 0x174401c0, 0x182401af,
+	0x18fe0331, 0x1a9602fe, 0x1c1502d2, 0x1d7e02ad, 0x1ed4028d, 0x201a0270, 0x21520256, 0x227d0240,
+	0x239f0443, 0x25c003fe, 0x27bf03c4, 0x29a10392, 0x2b6a0367, 0x2d1d0341, 0x2ebe031f, 0x304d0300,
+	0x31d105b0, 0x34a80555, 0x37520507, 0x39d504c5, 0x3c37048b, 0x3e7c0458, 0x40a8042a, 0x42bd0401,
+	0x44c20798, 0x488e071e, 0x4c1c06b6, 0x4f76065d, 0x52a50610, 0x55ac05cc, 0x5892058f, 0x5b590559,
+	0x5e0c0a23, 0x631c0980, 0x67db08f6, 0x6c55087f, 0x70940818, 0x74a007bd, 0x787d076c, 0x7c330723,
+};
+
+uint EncodeMaskSRGBByte(float value)
+{
+	const uint minimum = 0x39000000u;
+	if (!(value > asfloat(minimum))) { return 0; }
+	if (value >= 1.0) { return 255; }
+	uint bits = asuint(value);
+	uint coefficients = MaskLinearToByte[(bits-minimum)>>20];
+	uint bias = (coefficients>>16)<<9, scale = coefficients&65535;
+	return (bias+scale*((bits>>12)&255))>>16;
+}
+
+#if defined(CUSTOM_MASK_REDUCED_COVERAGE)
+int2 SourceSize;
+Texture2D<uint> SelectionIds;
+StructuredBuffer<uint4> SectionData;
+StructuredBuffer<uint> Membership;
+RWStructuredBuffer<uint> CapturedFields;
+uint4 InputLayout; // packet width, bits per selection, selected section count, selection code count
+uint4 FieldLayout; // first plane, words per plane, number of fields
+
+uint PacketWord(uint I) { return SelectionIds.Load(int3(I % InputLayout.x, I / InputLayout.x, 0)); }
+uint VisibleSelection(int2 P)
+{
+	uint Lanes = 32 / InputLayout.y;
+	uint Word = PacketWord(P.y * ((SourceSize.x + Lanes - 1) / Lanes) + P.x/Lanes);
+	uint Code = (Word >> ((P.x % Lanes)*InputLayout.y)) & ((1u<<InputLayout.y)-1u);
+	uint Nearest = 0;
+	for (uint I = 0; I < InputLayout.z; ++I)
+	{
+		int4 Rect = int4(SectionData[2*I]);
+		int2 Q = P - Rect.xy;
+		if (any(Q < 0) || any(Q >= Rect.zw)) continue;
+		uint4 S = SectionData[2*I+1];
+		uint N = 32/S.y;
+		uint Rank = (PacketWord(S.x + Q.y*S.z + Q.x/N) >> ((Q.x % N)*S.y)) & ((1u<<S.y)-1u);
+		if (Rank > Nearest) { Nearest = Rank; Code = S.w; }
+	}
+	return Code;
+}
+
+#if defined(MAX_CAPTURE_FIELDS)
+groupshared uint FieldRows[8 * MAX_CAPTURE_FIELDS];
+
+[numthreads(32,8,1)]
+void CaptureFieldsCS(uint2 Group : SV_GroupID, uint2 Local : SV_GroupThreadID, uint2 Pixel : SV_DispatchThreadID, uint Lane : SV_GroupIndex)
+{
+	uint FieldCount = FieldLayout.z;
+	if (Lane < 8 * FieldCount) FieldRows[Lane] = 0;
+	GroupMemoryBarrierWithGroupSync();
+	if (all(Pixel < uint2(SourceSize)))
+	{
+		uint Code = VisibleSelection(int2(Pixel));
+		uint Matches = Code < InputLayout.w ? Membership[Code] : 0;
+		while (Matches != 0)
+		{
+			uint Field = firstbitlow(Matches);
+			InterlockedOr(FieldRows[8 * Field + Local.y], 1u << Local.x);
+			Matches &= Matches - 1;
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	uint Stride = (SourceSize.x + 31) / 32;
+	uint FirstY = Group.y * 8;
+	uint RowY = FirstY + (Lane % 8);
+	if (Lane < 8 * FieldCount && RowY < uint(SourceSize.y))
+	{
+		uint Plane = (FieldLayout.x + Lane / 8) * FieldLayout.y;
+		CapturedFields[Plane + RowY * Stride + Group.x] = FieldRows[Lane];
+	}
+	if (Lane < FieldCount)
+	{
+		uint Any = 0, All = 0xffffffff;
+		for (uint Y = 0; Y < min(8u, uint(SourceSize.y) - FirstY); ++Y)
+		{
+			uint Row = FieldRows[8 * Lane + Y];
+			Any |= Row;
+			All &= Row;
+		}
+		uint Width = min(32u, uint(SourceSize.x) - 32 * Group.x);
+		uint Valid = 0xffffffffu >> (32 - Width);
+		uint Plane = (FieldLayout.x + Lane) * FieldLayout.y;
+		CapturedFields[Plane + (SourceSize.y + Group.y) * Stride + Group.x] = Any == 0 ? 0 : All == Valid ? 1 : 2;
+	}
+}
+#endif
+
+int2 TargetSize;
+int2 FullSourceSize;
+int2 TileOrigin;
+int2 TargetOrigin;
+int2 RegionSize;
+uint4 ResolveLayout; // words/field, fields/sample, temporal samples in this batch, output lanes
+uint FilterInLinearSpace;
+StructuredBuffer<int4> FilterSpans; // first source pixel, tap count, weight offset; X spans then Y spans
+StructuredBuffer<float> FilterWeights;
+StructuredBuffer<uint> Fields;
+StructuredBuffer<float4> Samples;
+StructuredBuffer<int4> ChannelFields;
+RWTexture2D<uint> Reduced;
+
+float SampleField(int Field, uint T, int2 Q, float4 Weights)
+{
+	if (Field < 0) return 0;
+	int2 Prev = max(Q-1, 0);
+	uint Stride = (SourceSize.x+31)/32;
+	uint Offset = (T*ResolveLayout.y+Field)*ResolveLayout.x;
+	uint2 X = uint2(Prev.x,Q.x);
+	uint2 A = uint2(Fields[Offset+Prev.y*Stride+X.x/32], Fields[Offset+Prev.y*Stride+X.y/32]);
+	uint2 B = uint2(Fields[Offset+Q.y*Stride+X.x/32], Fields[Offset+Q.y*Stride+X.y/32]);
+	return dot(float4((A>>(X%32))&1, (B>>(X%32))&1), Weights);
+}
+
+groupshared uint UniformField[4];
+
+uint UniformValue(int Field, int2 Lo, int2 Hi)
+{
+	uint Stride=(SourceSize.x+31)/32;
+	uint Base=Field*ResolveLayout.x+SourceSize.y*Stride;
+	Lo=clamp(Lo,0,SourceSize-1)/int2(32,8);
+	Hi=clamp(Hi,0,SourceSize-1)/int2(32,8);
+	uint First=Fields[Base+Lo.y*Stride+Lo.x];
+	if (First==2) return 2;
+	for (int Y=Lo.y; Y<=Hi.y; ++Y) for (int X=Lo.x; X<=Hi.x; ++X)
+		if (Fields[Base+Y*Stride+X]!=First) return 2;
+	return First;
+}
+
+float ChannelCoverage(uint C, int2 Q, float4 Weights)
+{
+	if (C>=ResolveLayout.w) return 0;
+	if (UniformField[C]!=2) return float(UniformField[C]);
+	int4 F=ChannelFields[C];
+	uint Byte=uint(floor(saturate(SampleField(F.x,0,Q,Weights))*255.0+.5));
+	return FilterInLinearSpace && F.w!=0 ? MaskByteToLinear[Byte] : Byte*(1./255.);
+}
+float4 SampleCoverage(int2 P)
+{
+	float4 Weights=Samples[0];
+	int2 Q=min(P+int2(Samples[1].xy),SourceSize-1);
+	return float4(ChannelCoverage(0,Q,Weights),ChannelCoverage(1,Q,Weights),ChannelCoverage(2,Q,Weights),ChannelCoverage(3,Q,Weights));
+}
+
+// Address in the cropped image first: filter taps must not bring discarded overscan back in.
+float4 CroppedCoverage(int2 P)
+{
+	P = clamp(P, 0, FullSourceSize - 1);
+	return SampleCoverage(clamp(P - TileOrigin, 0, SourceSize - 1));
+}
+// For eight 2:1 outputs, a ten-tap Lanczos5 axis spans at most 2*(8-1)+10 input pixels.
+groupshared float4 Footprint[24*24];
+groupshared float4 Horizontal[8*24];
+
+[numthreads(8,8,1)]
+void ResolveChannelsCS(uint2 Group : SV_GroupID, uint2 Local : SV_GroupThreadID, uint Lane : SV_GroupIndex)
+{
+	int2 Out = int2(Group*8+Local), Pixel = Out+TargetOrigin;
+	float4 Color = 0;
+	int2 Begin=int2(Group*8)+TargetOrigin;
+	if (Lane<4)
+	{
+		UniformField[Lane]=0;
+		if (Lane<ResolveLayout.w)
+		{
+			int2 End = min(Begin + 7, TargetSize - 1);
+			int4 LastX = FilterSpans[End.x], LastY = FilterSpans[TargetSize.x + End.y];
+			int2 Lo = int2(FilterSpans[Begin.x].x, FilterSpans[TargetSize.x + Begin.y].x);
+			int2 Hi = int2(LastX.x + LastX.y - 1, LastY.x + LastY.y - 1);
+			// Jitter reconstruction can use one native neighbor on either side of a filter tap.
+			UniformField[Lane] = UniformValue(ChannelFields[Lane].x, clamp(Lo, 0, FullSourceSize-1) - TileOrigin - 1,
+				clamp(Hi, 0, FullSourceSize-1) - TileOrigin + 1);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (max(max(UniformField[0],UniformField[1]),max(UniformField[2],UniformField[3]))<2)
+	{
+		if (all(Out<RegionSize))
+			Reduced[Out]=(UniformField[0]*255u)|((UniformField[1]*255u)<<8)|((UniformField[2]*255u)<<16)|((UniformField[3]*255u)<<24);
+		return;
+	}
+	if (all(FullSourceSize == TargetSize))
+	{
+		Color = CroppedCoverage(Pixel);
+	}
+	else if (all(FullSourceSize == TargetSize*2))
+	{
+		int4 XSpan = FilterSpans[0], YSpan = FilterSpans[TargetSize.x];
+		int2 Origin = Begin * 2 + int2(XSpan.x, YSpan.x);
+		uint Width = 14 + XSpan.y, Height = 14 + YSpan.y;
+		[loop] for (uint I = Lane; I < Width * Height; I += 64)
+			Footprint[I] = CroppedCoverage(Origin + int2(I % Width, I / Width));
+		GroupMemoryBarrierWithGroupSync();
+		[loop] for (uint I = Lane; I < 8 * Height; I += 64)
+		{
+			float4 Row = 0;
+			[loop] for (int K = 0; K < XSpan.y; ++K)
+				Row += Footprint[(I/8)*Width + (I%8)*2 + K] * FilterWeights[XSpan.z + K];
+			Horizontal[I] = Row;
+		}
+		GroupMemoryBarrierWithGroupSync();
+		[loop] for (int K = 0; K < YSpan.y; ++K)
+			Color += Horizontal[(2*Local.y+K)*8+Local.x] * FilterWeights[YSpan.z + K];
+	}
+	else if (all(Out < RegionSize))
+	{
+		int4 XSpan = FilterSpans[Pixel.x], YSpan = FilterSpans[TargetSize.x + Pixel.y];
+		[loop] for (int Y = 0; Y < YSpan.y; ++Y)
+		{
+			float4 Row = 0;
+			[loop] for (int X = 0; X < XSpan.y; ++X)
+				Row += CroppedCoverage(int2(XSpan.x + X, YSpan.x + Y)) * FilterWeights[XSpan.z + X];
+			Color += Row * FilterWeights[YSpan.z + Y];
+		}
+	}
+	if (any(Out >= RegionSize)) return;
+	uint Packed = 0;
+	for (uint C=0; C<ResolveLayout.w; ++C)
+	{
+		uint Byte = FilterInLinearSpace && ChannelFields[C].w != 0 ? EncodeMaskSRGBByte(Color[C]) : uint(floor(saturate(Color[C])*255.+.5));
+		Packed |= Byte << (8*C);
+	}
+	Reduced[Out] = Packed;
+}
+
+// One bit per target channel for interiors. Only fractional target pixels carry
+// an index and their byte coverages. Even the dense representation is reduced.
+uint4 PackingLayout; // target pixels, lanes, packet row width, interior words
+Texture2D<uint> TargetCoverage;
+RWTexture2D<uint> ReadbackPacket;
+RWStructuredBuffer<uint> EdgeCount;
+groupshared uint Interior[4];
+
+void WritePacket(uint I,uint V) { ReadbackPacket[uint2(I%PackingLayout.z,I/PackingLayout.z)]=V; }
+
+[numthreads(32,1,1)]
+void PackCoverageCS(uint3 Group : SV_GroupID, uint Lane : SV_GroupIndex)
+{
+	uint Block=Group.y*((RegionSize.x+31)/32)+Group.x;
+	uint I=Block*32+Lane;
+	if (Lane<4) Interior[Lane]=0;
+	GroupMemoryBarrierWithGroupSync();
+	if (I<PackingLayout.x)
+	{
+		uint V=TargetCoverage.Load(int3(I%RegionSize.x,I/RegionSize.x,0));
+		bool Fractional=false;
+		for(uint C=0; C<PackingLayout.y; ++C)
+		{
+			uint Byte=(V>>(8*C))&255u;
+			if (Byte==255) InterlockedOr(Interior[C],1u<<Lane);
+			else if (Byte!=0) Fractional=true;
+		}
+		if (Fractional)
+		{
+			uint E;
+			InterlockedAdd(EdgeCount[0],1u,E);
+			uint Offset=PackingLayout.w+2*E;
+			if (Offset+2<=PackingLayout.x) { WritePacket(2+Offset,I); WritePacket(3+Offset,V); }
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (Lane<PackingLayout.y && Block*32<PackingLayout.x && PackingLayout.w<=PackingLayout.x)
+		WritePacket(2+Block*PackingLayout.y+Lane,Interior[Lane]);
+}
+
+[numthreads(32,1,1)]
+void FinishCoverageCS(uint2 P : SV_DispatchThreadID)
+{
+	if (any(P>=uint2(RegionSize))) return;
+	uint I=P.y*RegionSize.x+P.x;
+	uint Words=PackingLayout.w+2*EdgeCount[0];
+	bool Dense=Words>=PackingLayout.x;
+	if (I==0) { WritePacket(0,Dense ? PackingLayout.x : Words); WritePacket(1,Dense); }
+	if (Dense) WritePacket(2+I,TargetCoverage.Load(int3(P,0)));
+}
+
+#else // HitProxy sample resolve
+float4 CompositeCoverage(int2 p, bool uniformRegion)
+{
+	float4 foreground = 0;
+	for (uint pass=0; pass<=IncludeBehind; ++pass)
+	{
+		float4 sum = 0;
+		float denominator = 0;
+		for (uint t=0;t<TemporalCount;++t)
+		{
+			uint plane = t*PassCount+pass;
+			float4 weights = SampleInfo[t*2];
+			int2 q = p + int2(SampleInfo[t*2+1].xy);
+			if (any(q >= SourceSize)) { continue; }
+			float total = dot(weights,1.0.xxxx);
+			denominator += total;
+			if (uniformRegion)
+			{
+				sum += ReadMembership(UniformCodes[plane],pass)*total;
+			}
+			else
+			{
+				int2 prev = max(q-1,0);
+				uint a = ReadCode(plane,prev), b = ReadCode(plane,int2(q.x,prev.y));
+				uint c = ReadCode(plane,int2(prev.x,q.y)), d = ReadCode(plane,q);
+				sum += ReadMembership(a,pass)*weights.x + ReadMembership(b,pass)*weights.y
+					+ ReadMembership(c,pass)*weights.z + ReadMembership(d,pass)*weights.w;
+			}
+		}
+		float4 bytes = floor(saturate(sum/max(denominator,1.e-8))*255.0 + 0.5);
+		if (pass == 0) { foreground = bytes; }
+		else { foreground.rgb = max(foreground.rgb, bytes.rgb); }
+	}
+	return float4(MaskByteToLinear[uint(foreground.r)], MaskByteToLinear[uint(foreground.g)],
+		MaskByteToLinear[uint(foreground.b)], foreground.a*(1.0/255.0));
+}
+
+uint PackOutputColor(float4 linearColor)
+{
+	uint4 u = uint4(EncodeMaskSRGBByte(linearColor.r), EncodeMaskSRGBByte(linearColor.g),
+		EncodeMaskSRGBByte(linearColor.b), uint(floor(saturate(linearColor.a)*255.0+0.5)));
+	return u.b | (u.g<<8) | (u.r<<16) | (u.a<<24);
+}
+
+// B=C=1/3 at the eight source taps of a 2:1 reduction.
+static const float MitchellHalf[8] = {-17./2304.,-27./2304.,295./2304.,901./2304.,
+	901./2304.,295./2304.,-27./2304.,-17./2304.};
+
+[numthreads(8,8,1)]
+void ResolveSSAACoverageCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+	int2 origin = int2(group.xy)*16-3;
+	if (!lane) { MixedRegion = uint(any(origin < 1) || any(origin+22 >= SourceSize)); TileOffset = 0; }
+	GroupMemoryBarrierWithGroupSync();
+	if (lane < TemporalCount*PassCount)
+	{
+		uint stride = ((SourceSize.x+31)/32)*BitsPerId;
+		uint base = PlaneWords*lane+stride*SourceSize.y;
+		int2 lo = clamp(origin-1,0,SourceSize-1)/int2(32,8);
+		int2 hi = clamp(origin+22,0,SourceSize-1)/int2(32,8);
+		uint cols = (SourceSize.x+31)/32;
+		uint first = HistoryIds[base+lo.y*cols+lo.x], diff = uint(first==0xffffffffu);
+		for (int y=lo.y;y<=hi.y;++y) for (int x=lo.x;x<=hi.x;++x) { diff |= first ^ HistoryIds[base+y*cols+x]; }
+		UniformCodes[lane]=first;
+		if (diff) { InterlockedOr(MixedRegion,1); }
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (MixedRegion == 0)
+	{
+		if (!lane) { FinalColors[0] = PackOutputColor(CompositeCoverage(origin,true)); }
+	}
+	else
+	{
+		for (uint i=lane;i<484;i+=64)
+		{
+			int2 p = clamp(origin+int2(i%22,i/22),0,SourceSize-1);
+			SourceColors[i] = CompositeCoverage(p,false);
+		}
+		GroupMemoryBarrierWithGroupSync();
+		for (uint i=lane;i<176;i+=64)
+		{
+			float4 row = 0;
+			[unroll] for (uint k=0;k<8;++k) { row += SourceColors[(i/8)*22+(i%8)*2+k] * MitchellHalf[k]; }
+			Horizontal[i] = row;
+		}
+		GroupMemoryBarrierWithGroupSync();
+		float4 color = 0;
+		[unroll] for (uint k=0;k<8;++k) { color += Horizontal[(2*local.y+k)*8+local.x]*MitchellHalf[k]; }
+		FinalColors[lane] = PackOutputColor(color);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	bool tested = MixedRegion != 0;
+	if (!lane) { HasThird = 0; }
+	GroupMemoryBarrierWithGroupSync();
+	if (tested && FinalColors[lane]!=FinalColors[0]) { InterlockedOr(HasThird,1); }
+	GroupMemoryBarrierWithGroupSync();
+	uint2 grid = (uint2(SourceSize/2)+7)/8;
+	uint header = 1+2*(group.y*grid.x+group.x);
+	if (!lane)
+	{
+		if (HasThird) { InterlockedAdd(PacketWords[uint2(0,0)],16*StoredChannels,TileOffset); }
+		StoreWord(header,FinalColors[0]);
+		StoreWord(header+1,HasThird ? 0x80000000u | TileOffset : 0);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (HasThird && lane<16*StoredChannels)
+	{
+		uint slot=lane/16, first=(lane%16)*4;
+		uint shift=((ChannelSources>>(slot*2))&3)*8;
+		uint word=0;
+		[unroll] for (uint i=0;i<4;++i) { word |= ((FinalColors[first+i]>>shift)&255) << (i*8); }
+		StoreWord(1+2*grid.x*grid.y+TileOffset+lane,word);
+	}
+}
+
 #if SOLID_TILES
 groupshared uint TileWords[64];
 #endif
@@ -166,3 +860,6 @@ void ResolveSelectionCS(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupInd
 	}
 #endif
 }
+#endif
+#endif // compute shader family
+#endif // COMPUTESHADER

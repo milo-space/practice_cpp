@@ -1,8 +1,11 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Graph/MovieGraphCustomMaskGPUNode.h"
-#include "Graph/CustomMovieGraphPipeline.h"
-#include "Graph/MovieGraphImageDownsample.h"
+#include "Graph/MovieGraphConfig.h"
+#include "Graph/MovieGraphPipeline.h"
+#include "Graph/MovieGraphDownsampleNode.h"
+#include "Graph/Nodes/MovieGraphDeferredPassNode.h"
+#include "Engine/TextureRenderTarget2D.h"
 
 #include "Graph/MovieGraphBlueprintLibrary.h"
 #include "GlobalShader.h"
@@ -18,6 +21,7 @@
 #include "Algo/BinarySearch.h"
 #include "Algo/Count.h"
 #include "Async/ParallelFor.h"
+#include "Camera/CameraActor.h"
 #include "CanvasTypes.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -49,10 +53,13 @@
 #include "HAL/PlatformTime.h"
 #include "PostProcess/LensDistortion.h"
 #include "Tasks/Task.h"
+#include "Templates/UnrealTemplate.h"
 #include "RenderingThread.h"
 #include "TickableObjectRenderThread.h"
 #include "RHIGPUReadback.h"
 #include "String/LexFromString.h"
+#include "UObject/SoftObjectPtr.h"
+#include "UObject/UnrealType.h"
 #include <algorithm>
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
@@ -70,14 +77,17 @@ THIRD_PARTY_INCLUDES_START
 THIRD_PARTY_INCLUDES_END
 #endif
 
-#if WITH_EDITOR
 #include "GlobalRenderResources.h"
+#include "SceneRendering.h"
+#include "ScenePrivate.h"
+#include "PostProcess/PostProcessInputs.h"
+#include "PostProcess/DiaphragmDOF.h"
+#include "SceneTextures.h"
+#if WITH_EDITOR
 #include "Materials/Material.h"
 #include "MeshPassProcessor.inl"
 #include "PrimitiveSceneInfo.h"
 #include "PrimitiveSceneProxy.h"
-#include "SceneRendering.h"
-#include "SceneTextures.h"
 #include "SimpleMeshDrawCommandPass.h"
 #include "StaticMeshBatch.h"
 #include "Editor/EditorPerProjectUserSettings.h"
@@ -92,65 +102,43 @@ extern ENGINE_API const TSparseArray<HHitProxy*>& GetAllHitProxies();
 
 namespace UE::MoviePipelineExtensions::Private
 {
-	struct FCustomMaskLensDistortion::FObservation final : ISceneViewExtension
+	bool MayDistortHitProxies(const FSceneViewFamily& Family, const FSceneView& View, const AActor* ViewActor)
 	{
-		explicit FObservation(uint32 InCameraId) : CameraId(InCameraId) {}
-
-		virtual void PreRenderView_RenderThread(FRDGBuilder&, FSceneView& View) override
-		{
-			if (View.ViewActor.ActorUniqueId == CameraId && View.Family->Views[0] == &View)
-			{
-				// Appended after the family's extensions. Camera Calibration has now
-				// set the same LUT used by HitProxyCopy for this camera and sample.
-				bHasCalibrationLUT = LensDistortion::GetLUTUnsafe(View).IsEnabled();
-				Ready.Trigger();
-			}
-		}
-
-		const uint32 CameraId;
-		UE::Tasks::FTaskEvent Ready{UE_SOURCE_LOCATION};
-		bool bHasCalibrationLUT = false;
-	};
-
-	void FCustomMaskLensDistortion::BeginSample()
-	{
-		Observation.Reset();
-	}
-
-	void FCustomMaskLensDistortion::ObserveForeground(FSceneViewFamily& Family, const FSceneView& View)
-	{
-		if (!Observation && View.ViewActor.IsSet() && FModuleManager::Get().IsModuleLoaded(TEXT("CameraCalibrationCore")))
-		{
-			Observation = MakeShared<FObservation>(View.ViewActor.ActorUniqueId);
-			Family.ViewExtensions.Add(Observation.ToSharedRef());
-		}
-	}
-
-	void FCustomMaskLensDistortion::FinishForegroundSubmission() const
-	{
-		if (Observation && !Observation->Ready.IsCompleted())
-		{
-			// An abandoned view may skip the callback. Keep this notification in
-			// submission order with the foreground, independently of GPU completion.
-			ENQUEUE_RENDER_COMMAND(CustomMaskFinishLensObservation)(
-				[Pending = Observation](FRHICommandListImmediate&)
-				{
-					if (!Pending->Ready.IsCompleted()) { Pending->Ready.Trigger(); }
-				});
-		}
-	}
-
-	bool FCustomMaskLensDistortion::IsApplied(const FSceneViewFamily& Family, const FSceneView& View) const
-	{
-		// The renderer installs Panini after running the view extensions.
 		static const IConsoleVariable* PaniniD = IConsoleManager::Get().FindConsoleVariable(TEXT("r.LensDistortion.Panini.D"));
-		if (Family.EngineShowFlags.LensDistortion && View.IsPerspectiveProjection() && PaniniD && PaniniD->GetFloat() > 0.01f)
+		if (Family.EngineShowFlags.LensDistortion && View.ViewMatrices.IsPerspectiveProjection() && PaniniD && PaniniD->GetFloat() > 0.01f)
 		{
 			return true;
 		}
-		if (!Observation || Observation->CameraId != View.ViewActor.ActorUniqueId) { return false; }
-		Observation->Ready.Wait();
-		return Observation->bHasCalibrationLUT;
+
+		// CameraCalibration keys its HitProxy displacement by the view camera's actor ID.
+		static const FName LensModule(TEXT("LensComponent"));
+		if (!ViewActor || !ViewActor->IsA<ACameraActor>() || !FModuleManager::Get().IsModuleLoaded(LensModule))
+		{
+			return false;
+		}
+		static const TSoftClassPtr<UActorComponent> LensComponentClass(FSoftObjectPath(TEXT("/Script/LensComponent.LensComponent")));
+		const UClass* LensClass = LensComponentClass.Get();
+		if (LensClass)
+		{
+			for (const UActorComponent* Component : ViewActor->GetComponents())
+			{
+				if (Component && Component->IsA(LensClass))
+				{
+					// Read the optional component's applied state on the game thread. The
+					// post-process material path attaches a MID and never warps HitProxies.
+					static const FName SetupName(TEXT("bIsDistortionSetup"));
+					static const FName MaterialName(TEXT("LastDistortionMID"));
+					const FBoolProperty* Setup = FindFProperty<FBoolProperty>(LensClass, SetupName);
+					const FObjectPropertyBase* Material = FindFProperty<FObjectPropertyBase>(LensClass, MaterialName);
+					if ((!Setup || Setup->GetPropertyValue_InContainer(Component)) &&
+						(!Material || !Material->GetObjectPropertyValue_InContainer(Component)))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		return false;
 	}
 
 	bool FCustomMaskHitProxyRegistry::HasChanged(const FMovieGraphTimeStepData& Time, int32& Checks, double& CheckMs)
@@ -213,7 +201,7 @@ namespace UE::MoviePipelineExtensions::Private
 		if (!SettingsFrame.IsSet() || SettingsFrame.GetValue() != Time.OutputFrameNumber || bDiscardedSettings != Time.bDiscardOutput)
 		{
 			const bool bWasAperture = UsesAperture();
-			const auto* Node = Time.EvaluatedConfig->GetSettingForBranch<UMovieGraphImageDownsample>(UMovieGraphNode::GlobalsPinName, false);
+			const auto* Node = Time.EvaluatedConfig->GetSettingForBranch<UMovieGraphDownsampleNode>(UMovieGraphNode::GlobalsPinName, false);
 			if (Node)
 			{
 				const auto& Global = Node->DownsampleSettings;
@@ -752,8 +740,26 @@ namespace UE::MovieGraph::MaskGPU
 		int32 FieldCount = 0;
 	};
 
+	// One immutable reference per deferred camera/layer/sample. Only compact guidance survives its RDG.
+	struct FDeferredLensSample
+	{
+		FIntPoint Size{};
+		FIntRect CameraRect{};
+		FIntPoint CameraExtent{};
+		FMatrix Projection = FMatrix::Identity;
+		FVector CameraOrigin{}, CameraForward{};
+		float AutoBeforeDOF = 0;
+		TRefCountPtr<IPooledRenderTarget> Guide, Tiles;
+		bool bMotion = false, bDOF = false, bAfterDOF = false, bAfterMotion = false;
+		float Squeeze = 1.f;
+	};
+
 	struct FReducedHistory
 	{
+		TSharedPtr<FDeferredLensSample> Lens;
+		FVector4f LensUV = FVector4f(1, 1, 0, 0);
+		TArray<uint8> LensStages;
+		TArray<FIntPoint> LensStageFields;
 		FIntPoint Size{};
 		uint32 FieldCount = 0, Samples = 0;
 		TRefCountPtr<FRDGPooledBuffer> Buffer; // render thread
@@ -771,6 +777,328 @@ namespace UE::MovieGraph::MaskGPU
 		// Separable filter tables, populated on the render thread and reused across samples and masks.
 		TRefCountPtr<FRDGPooledBuffer> Spans;
 		TRefCountPtr<FRDGPooledBuffer> Weights;
+	};
+
+	class FMaskLensShader : public FGlobalShader
+	{
+	public:
+		using FGlobalShader::FGlobalShader;
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& P) { return IsFeatureLevelSupported(P.Platform, ERHIFeatureLevel::SM5); }
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& P, FShaderCompilerEnvironment& Out)
+		{
+			FGlobalShader::ModifyCompilationEnvironment(P, Out);
+			Out.SetDefine(TEXT("CUSTOM_MASK_LENS"), 1);
+		}
+	};
+
+	class FMaskLensGuideCS final : public FMaskLensShader
+	{
+		DECLARE_GLOBAL_SHADER(FMaskLensGuideCS);
+		SHADER_USE_PARAMETER_STRUCT(FMaskLensGuideCS, FMaskLensShader);
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+			SHADER_PARAMETER(FIntPoint, GuideSize)
+			SHADER_PARAMETER(FIntVector4, DepthRect)
+			SHADER_PARAMETER(FVector4f, Shutter)
+			SHADER_PARAMETER(FMatrix44f, CameraMotionOverride)
+			SHADER_PARAMETER(float, CocInfinityRadius)
+			SHADER_PARAMETER(float, CocInFocusRadius)
+			SHADER_PARAMETER(float, CocMinRadius)
+			SHADER_PARAMETER(float, CocMaxRadius)
+			SHADER_PARAMETER(float, DepthBlurRadius)
+			SHADER_PARAMETER(float, DepthBlurExponent)
+			SHADER_PARAMETER(uint32, bCocEnableDynamicRadiusOffset)
+			SHADER_PARAMETER_TEXTURE(Texture2D, DynamicRadiusOffsetLUT)
+			SHADER_PARAMETER_SAMPLER(SamplerState, DynamicRadiusOffsetLUTSampler)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, LensDepth)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, LensVelocity)
+			SHADER_PARAMETER(uint32, UseLensLUT)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float2>, LensUndistort)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float2>, LensDistort)
+			SHADER_PARAMETER_SAMPLER(SamplerState, LensSampler)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint2>, OutGuide)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutTiles)
+		END_SHADER_PARAMETER_STRUCT()
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& P, FShaderCompilerEnvironment& Out)
+		{
+			FMaskLensShader::ModifyCompilationEnvironment(P, Out);
+			Out.SetDefine(TEXT("CUSTOM_MASK_LENS_GUIDE"), 1);
+		}
+	};
+	IMPLEMENT_GLOBAL_SHADER(FMaskLensGuideCS, "/MovieGraphMask/MovieGraphCustomMaskGPUNode.usf", "LensGuideCS", SF_Compute);
+
+	class FMaskLensDilateCS final : public FMaskLensShader
+	{
+		DECLARE_GLOBAL_SHADER(FMaskLensDilateCS);
+		SHADER_USE_PARAMETER_STRUCT(FMaskLensDilateCS, FMaskLensShader);
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(FIntPoint, TileSize)
+			SHADER_PARAMETER(float, LensSqueeze)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, SourceTiles)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, DilatedTiles)
+		END_SHADER_PARAMETER_STRUCT()
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& P, FShaderCompilerEnvironment& Out)
+		{
+			FMaskLensShader::ModifyCompilationEnvironment(P, Out);
+			Out.SetDefine(TEXT("CUSTOM_MASK_LENS_DILATE"), 1);
+		}
+	};
+	IMPLEMENT_GLOBAL_SHADER(FMaskLensDilateCS, "/MovieGraphMask/MovieGraphCustomMaskGPUNode.usf", "LensDilateCS", SF_Compute);
+
+	class FMaskLensUniformCS final : public FMaskLensShader
+	{
+		DECLARE_GLOBAL_SHADER(FMaskLensUniformCS);
+		SHADER_USE_PARAMETER_STRUCT(FMaskLensUniformCS, FMaskLensShader);
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(FIntPoint, RegionSize)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, CoverageInput)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint2>, UniformTiles)
+		END_SHADER_PARAMETER_STRUCT()
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& P, FShaderCompilerEnvironment& Out)
+		{
+			FMaskLensShader::ModifyCompilationEnvironment(P, Out);
+			Out.SetDefine(TEXT("CUSTOM_MASK_LENS_UNIFORM"), 1);
+		}
+	};
+	IMPLEMENT_GLOBAL_SHADER(FMaskLensUniformCS, "/MovieGraphMask/MovieGraphCustomMaskGPUNode.usf", "LensUniformCS", SF_Compute);
+
+	class FMaskLensFilterCS final : public FMaskLensShader
+	{
+		DECLARE_GLOBAL_SHADER(FMaskLensFilterCS);
+		SHADER_USE_PARAMETER_STRUCT(FMaskLensFilterCS, FMaskLensShader);
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(FIntPoint, GuideSize)
+			SHADER_PARAMETER(FIntPoint, TargetSize)
+			SHADER_PARAMETER(FIntPoint, TargetOrigin)
+			SHADER_PARAMETER(FIntPoint, RegionSize)
+			SHADER_PARAMETER(FVector4f, GuideUV)
+			SHADER_PARAMETER(FUintVector4, LaneStages)
+			SHADER_PARAMETER(uint32, LensPass)
+			SHADER_PARAMETER(uint32, GammaLanes)
+			SHADER_PARAMETER(float, LensSqueeze)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, LensGuide)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, LensTiles)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, CoverageInput)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint2>, CoverageTiles)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, CoverageOutput)
+		END_SHADER_PARAMETER_STRUCT()
+	};
+	IMPLEMENT_GLOBAL_SHADER(FMaskLensFilterCS, "/MovieGraphMask/MovieGraphCustomMaskGPUNode.usf", "LensFilterCS", SF_Compute);
+
+	class FMaskLensComposeCS final : public FMaskLensShader
+	{
+		DECLARE_GLOBAL_SHADER(FMaskLensComposeCS);
+		SHADER_USE_PARAMETER_STRUCT(FMaskLensComposeCS, FMaskLensShader);
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(FIntPoint, RegionSize)
+			SHADER_PARAMETER(uint32, GammaLanes)
+			SHADER_PARAMETER(uint32, ComposeFlags)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, CoverageInput)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, LateA)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, LateB)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, CoverageOutput)
+		END_SHADER_PARAMETER_STRUCT()
+	};
+	IMPLEMENT_GLOBAL_SHADER(FMaskLensComposeCS, "/MovieGraphMask/MovieGraphCustomMaskGPUNode.usf", "LensComposeCS", SF_Compute);
+
+	// MRG creates a distinct render target per branch, camera, and renderer. Match that target
+	// on the game thread before consuming any render-thread scene textures.
+	class FDeferredLensView final : public FWorldSceneViewExtension
+	{
+	public:
+		FDeferredLensView(const FAutoRegister& Register, UMovieGraphDefaultRenderer* InRenderer,
+			const FMovieGraphRenderPassLayerData& InLayer, bool Motion, bool DOF, uint64 Budget)
+			: FWorldSceneViewExtension(Register, InRenderer->GetWorld()), Renderer(InRenderer), Layer(InLayer), bMotion(Motion), bDOF(DOF), GuideBudget(Budget / 8) {}
+
+		void BeginRenderViewFamily(FSceneViewFamily& Family) override
+		{
+			if (!Renderer.IsValid() || Family.Views.Num() != 1 || Family.EngineShowFlags.HitProxies || Family.EngineShowFlags.PathTracing ||
+				!Family.Views[0]->bIsOfflineRender || !Family.EngineShowFlags.PostProcessing) { return; }
+			const auto Time = Renderer->GetOwningGraph()->GetTimeStepInstance()->GetCalculatedTimeData();
+			if (Time.bDiscardOutput || !Time.EvaluatedConfig) { return; }
+			const auto* Deferred = Time.EvaluatedConfig->GetSettingForBranch<UMovieGraphDeferredRenderPassNode>(Layer.BranchName, false);
+			if (!Deferred) { return; }
+			const bool Matches = Renderer->GetPreviewData().ContainsByPredicate([&](const FMovieGraphImagePreviewData& Data) {
+				auto* Target = Cast<UTextureRenderTarget2D>(Data.Texture);
+				return Target && Data.Identifier.RootBranchName == Layer.BranchName && Data.Identifier.CameraName == Layer.CameraName &&
+					Data.Identifier.RendererName == Deferred->GetRendererName() &&
+					Target->GameThread_GetRenderTargetResource() == Family.RenderTarget;
+			});
+			if (!Matches) { return; }
+			if (Tick != GFrameCounter || Frame != Time.OutputFrameNumber || Temporal != Time.TemporalSampleIndex)
+			{
+				Samples.Reset();
+				Tick = GFrameCounter; Frame = Time.OutputFrameNumber; Temporal = Time.TemporalSampleIndex;
+				const UMovieGraphImagePassBaseNode& Pass = *Deferred;
+				BeautyTiles = Pass.GetTileCount();
+				SpatialCount = FMath::Max(1, Pass.GetNumSpatialSamples());
+			}
+			auto Sample = MakeShared<FDeferredLensSample>();
+			const FSceneView& View = *Family.Views[0];
+			Sample->CameraExtent = Family.RenderTarget->GetSizeXY();
+			Sample->CameraRect = View.UnscaledViewRect;
+			Sample->Projection = View.ViewMatrices.GetProjectionNoAAMatrix();
+			const auto* Down = Time.EvaluatedConfig->GetSettingForBranch<UMovieGraphDownsampleNode>(UMovieGraphNode::GlobalsPinName, false);
+			const bool Resize = Down && (Down->DownsampleSettings.TransformMode == EMovieGraphImageTransformMode::CropAndResize ||
+				Down->DownsampleSettings.TransformMode == EMovieGraphImageTransformMode::ResizePreserveOverscan);
+			const int32 W = Down ? (Resize ? FMath::Clamp(Down->DownsampleSettings.TargetWidth, 1, Sample->CameraExtent.X) : Sample->CameraExtent.X)
+				: FMath::Max(1, Sample->CameraExtent.X / 2);
+			const double Ratio = FMath::Min(double(W) / Sample->CameraExtent.X,
+				FMath::Sqrt(double(GuideBudget) / (8. * Sample->CameraRect.Width() * Sample->CameraRect.Height())));
+			Sample->Size = FIntPoint(FMath::Max(1, FMath::RoundToInt(Sample->CameraRect.Width() * Ratio)),
+				FMath::Max(1, FMath::RoundToInt(Sample->CameraRect.Height() * Ratio)));
+			Samples.Add(Sample);
+			LastFamily = &Family;
+			ENQUEUE_RENDER_COMMAND(MatchDeferredMaskLensView)([Self = StaticCastSharedRef<FDeferredLensView>(AsShared()), Sample, Target = Family.RenderTarget](FRHICommandListImmediate&) {
+				Self->RenderTarget = Target;
+				Self->RenderSample = Sample;
+			});
+		}
+
+		void PostCreateSceneRenderer(const FSceneViewFamily& Family, ISceneRenderer* SceneRenderer) override
+		{
+			if (&Family != LastFamily || Samples.IsEmpty()) { return; }
+			LastFamily = nullptr;
+			const auto& View = static_cast<FSceneRenderer*>(SceneRenderer)->Views[0];
+			Samples.Last()->AutoBeforeDOF = View.AutoBeforeDOFTranslucencyBoundary;
+			Samples.Last()->CameraOrigin = View.ViewMatrices.GetViewOrigin();
+			Samples.Last()->CameraForward = View.ViewMatrices.GetOverriddenTranslatedViewMatrix().GetColumn(2);
+		}
+
+		TSharedPtr<FDeferredLensSample> GetSample(const FMovieGraphTimeStepData& Time, FIntPoint MaskTiles, FIntPoint Tile, int32 Spatial) const
+		{
+			if (Tick != GFrameCounter || Frame != Time.OutputFrameNumber || Temporal != Time.TemporalSampleIndex ||
+				(BeautyTiles != FIntPoint(1,1) && BeautyTiles != MaskTiles)) { return nullptr; }
+			const int32 TileIndex = BeautyTiles == FIntPoint(1,1) ? 0 : Tile.Y * BeautyTiles.X + Tile.X;
+			const int32 Index = TileIndex * SpatialCount + (SpatialCount == 1 ? 0 : Spatial);
+			return (SpatialCount == 1 || Spatial < SpatialCount) && Samples.IsValidIndex(Index) ? Samples[Index] : nullptr;
+		}
+
+		void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
+			FPostProcessingPassDelegateArray&, bool bEnabled) override
+		{
+			// Includes UE's camera-cut, motion-vector simulation, visualization and show-flag checks.
+			if (Pass == EPostProcessingPass::MotionBlur && RenderSample && RenderTarget == View.Family->RenderTarget)
+			{
+				RenderSample->bMotion = bEnabled && bMotion && !View.Family->EngineShowFlags.VisualizeMotionBlur;
+				if (PendingView == &View && PendingGraph && PendingInputs)
+				{
+					BuildGuide(*PendingGraph, View, PendingInputs.GetValue());
+					PendingInputs.Reset();
+					PendingGraph = nullptr;
+					PendingView = nullptr;
+				}
+				const int32 Flags = int32(RenderSample->bMotion) | (int32(RenderSample->bDOF) << 1) |
+					(int32(RenderSample->bAfterDOF) << 2) | (int32(RenderSample->bAfterMotion) << 3);
+				if (LastFlags != Flags)
+				{
+					LastFlags = Flags;
+					UE_LOG(LogMovieGraphCustomMaskGPU, Display, TEXT("[CustomMaskGPU] Stage=DeferredLens camera=%s guidance=%dx%d motion=%d dof=%d afterDOF=%d afterMotion=%d aa=%d"),
+						*Layer.CameraName, RenderSample->Size.X, RenderSample->Size.Y, RenderSample->bMotion, RenderSample->bDOF,
+						RenderSample->bAfterDOF, RenderSample->bAfterMotion, int32(View.AntiAliasingMethod));
+				}
+			}
+		}
+
+		void PrePostProcessPass_RenderThread(FRDGBuilder& Graph, const FSceneView& SceneView, const FPostProcessingInputs& Inputs) override
+		{
+			if (!RenderSample || RenderTarget != SceneView.Family->RenderTarget || !SceneView.bIsOfflineRender || !Inputs.SceneTextures) { return; }
+			PendingGraph = &Graph;
+			PendingView = &SceneView;
+			PendingInputs.Emplace(Inputs);
+		}
+
+		void PostRenderViewFamily_RenderThread(FRDGBuilder&, FSceneViewFamily& Family) override
+		{
+			if (Family.RenderTarget == RenderTarget)
+			{
+				PendingGraph = nullptr;
+				PendingView = nullptr;
+				PendingInputs.Reset();
+			}
+		}
+
+	private:
+		void BuildGuide(FRDGBuilder& Graph, const FSceneView& SceneView, const FPostProcessingInputs& Inputs)
+		{
+			auto& Sample = *RenderSample;
+			const auto& View = static_cast<const FViewInfo&>(SceneView);
+			const auto& PP = View.FinalPostProcessSettings;
+			static const auto* Quality = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.DepthOfFieldQuality"));
+			Sample.bDOF = bDOF && View.Family->EngineShowFlags.DepthOfField && !View.Family->EngineShowFlags.VisualizeDOF &&
+				Quality && Quality->GetValueOnRenderThread() > 0 && DiaphragmDOF::IsSupported(View.GetShaderPlatform()) &&
+				(PP.DepthOfFieldFocalDistance > 0 || PP.DepthOfFieldDepthBlurRadius > 0);
+			if (!Sample.bDOF && !Sample.bMotion) { return; }
+			auto* P = Graph.AllocParameters<FMaskLensGuideCS::FParameters>();
+			P->View = View.ViewUniformBuffer;
+			P->GuideSize = Sample.Size;
+			const auto Rect = [](FIntRect R) { return FIntVector4(R.Min.X, R.Min.Y, R.Width(), R.Height()); };
+			P->DepthRect = Rect(View.ViewRect);
+			P->LensDepth = Inputs.SceneTextures->GetParameters()->SceneDepthTexture;
+			P->LensVelocity = Inputs.SceneTextures->GetParameters()->GBufferVelocityTexture;
+			const auto& LateDOF = Inputs.TranslucencyViewResourcesMap.Get(ETranslucencyPass::TPT_TranslucencyAfterDOF);
+			const auto& LateMotion = Inputs.TranslucencyViewResourcesMap.Get(ETranslucencyPass::TPT_TranslucencyAfterMotionBlur);
+			Sample.bAfterDOF = LateDOF.IsValid() && (LateDOF.ColorTexture.IsValid() || LateDOF.ColorModulateTexture.IsValid());
+			Sample.bAfterMotion = LateMotion.IsValid() && (LateMotion.ColorTexture.IsValid() || LateMotion.ColorModulateTexture.IsValid());
+			const auto& LUT = LensDistortion::GetLUTUnsafe(View);
+			P->UseLensLUT = LUT.IsEnabled();
+			P->LensUndistort = LUT.IsEnabled() ? LUT.UndistortingDisplacementTexture : GSystemTextures.GetBlackDummy(Graph);
+			P->LensDistort = LUT.IsEnabled() ? LUT.DistortingDisplacementTexture : GSystemTextures.GetBlackDummy(Graph);
+			P->LensSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp>::GetRHI();
+			const float Scale = (View.ViewState ? View.ViewState->MotionBlurTimeScale : 1.f) * PP.MotionBlurAmount * .25f;
+			P->Shutter = FVector4f(Scale, PP.MotionBlurMax * .005f, View.bCameraMotionBlur.Get(true) ? 1.f : 0.f, View.ClipToPrevClipOverride.IsSet() ? 1.f : 0.f);
+			P->CameraMotionOverride = FMatrix44f(View.ClipToPrevClipOverride.Get(FMatrix::Identity));
+			const float Aspect = float(View.UnscaledViewRect.Width()) / View.UnscaledViewRect.Height() * PP.DepthOfFieldAspectRatioScalar;
+			Sample.Squeeze = FMath::Clamp(PP.DepthOfFieldSqueezeFactor, .1f, 10.f);
+			const float SensorHeight = PP.DepthOfFieldSensorWidth * .1f * Sample.Squeeze / FMath::Max(.001f, Aspect);
+			const float FocalLength = .5f * SensorHeight * View.ViewMatrices.GetProjectionMatrix().M[1][1];
+			const float Focus = PP.DepthOfFieldFocalDistance;
+			const float Basis = Sample.Size.X;
+			P->CocInfinityRadius = Sample.bDOF && Focus > FocalLength && PP.DepthOfFieldFstop > 0 ?
+				Basis * .5f * FocalLength * FocalLength / (PP.DepthOfFieldFstop * (Focus - FocalLength) * SensorHeight * Aspect) : 0.f;
+			static const auto* NearLimit = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.DOF.Kernel.MaxForegroundRadius"));
+			static const auto* FarLimit = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.DOF.Kernel.MaxBackgroundRadius"));
+			P->CocMinRadius = Sample.bDOF ? -NearLimit->GetValueOnRenderThread() * Basis : 0.f;
+			P->CocMaxRadius = Sample.bDOF ? FarLimit->GetValueOnRenderThread() * Basis : 0.f;
+			P->DepthBlurRadius = PP.DepthOfFieldDepthBlurRadius * Basis / 960.f;
+			P->DepthBlurExponent = 1.f / FMath::Max(.001f, PP.DepthOfFieldDepthBlurAmount * 100000.f);
+			P->CocInFocusRadius = View.InFocusDistance > 0 ? FMath::Max(0.f, P->CocInfinityRadius * (1.f - Focus / View.InFocusDistance)) : 0.f;
+			P->bCocEnableDynamicRadiusOffset = View.bEnableDynamicCocOffset && View.DynamicCocOffsetLUT.IsValid();
+			P->DynamicRadiusOffsetLUT = P->bCocEnableDynamicRadiusOffset ? View.DynamicCocOffsetLUT.GetReference() : GWhiteTexture->TextureRHI.GetReference();
+			P->DynamicRadiusOffsetLUTSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp>::GetRHI();
+			const FIntPoint Tiles = FIntPoint::DivideAndRoundUp(Sample.Size, 16);
+			auto* Guide = Graph.CreateTexture(FRDGTextureDesc::Create2D(Sample.Size, PF_R32G32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV), TEXT("CustomMask.DeferredLensGuide"));
+			auto* Tile = Graph.CreateTexture(FRDGTextureDesc::Create2D(Tiles, PF_FloatRGBA, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV), TEXT("CustomMask.DeferredLensTiles"));
+			P->OutGuide = Graph.CreateUAV(Guide);
+			P->OutTiles = Graph.CreateUAV(Tile);
+			FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMask Capture deferred lens"), TShaderMapRef<FMaskLensGuideCS>(View.ShaderMap), P, FIntVector(Tiles.X, Tiles.Y, 1));
+			Graph.QueueTextureExtraction(Guide, &Sample.Guide);
+			auto* Dilated = Graph.CreateTexture(FRDGTextureDesc::Create2D(FIntPoint(Tiles.X * 2, Tiles.Y), PF_R32_UINT,
+				FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV), TEXT("CustomMask.DeferredLensReach"));
+			auto* D = Graph.AllocParameters<FMaskLensDilateCS::FParameters>();
+			D->TileSize = Tiles;
+			D->LensSqueeze = Sample.Squeeze;
+			D->SourceTiles = Tile;
+			D->DilatedTiles = Graph.CreateUAV(Dilated);
+			AddClearUAVPass(Graph, D->DilatedTiles, 0u);
+			FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMask Deferred lens reach"), TShaderMapRef<FMaskLensDilateCS>(View.ShaderMap), D,
+				FComputeShaderUtils::GetGroupCount(Tiles, FIntPoint(8, 8)));
+			Graph.QueueTextureExtraction(Dilated, &Sample.Tiles);
+		}
+		FRDGBuilder* PendingGraph = nullptr;
+		const FSceneView* PendingView = nullptr;
+		TOptional<FPostProcessingInputs> PendingInputs;
+		TWeakObjectPtr<UMovieGraphDefaultRenderer> Renderer;
+		FMovieGraphRenderPassLayerData Layer;
+		bool bMotion, bDOF;
+		uint64 GuideBudget;
+		uint64 Tick = MAX_uint64;
+		int32 Frame = INDEX_NONE, Temporal = INDEX_NONE, SpatialCount = 1, LastFlags = INDEX_NONE;
+		FIntPoint BeautyTiles{1,1};
+		const FSceneViewFamily* LastFamily = nullptr;
+		TArray<TSharedPtr<FDeferredLensSample>> Samples;
+		const FRenderTarget* RenderTarget = nullptr;
+		TSharedPtr<FDeferredLensSample> RenderSample;
 	};
 
 	inline constexpr int32 MaxFieldsPerCapture = 16;
@@ -810,6 +1138,8 @@ namespace UE::MovieGraph::MaskGPU
 	{
 		DECLARE_GLOBAL_SHADER(FResolveReducedChannelsCS);
 		SHADER_USE_PARAMETER_STRUCT(FResolveReducedChannelsCS, FReducedCoverageShader);
+		class FStageMembership : SHADER_PERMUTATION_BOOL("CUSTOM_MASK_STAGE_MEMBERSHIP");
+		using FPermutationDomain = TShaderPermutationDomain<FStageMembership>;
 		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 			SHADER_PARAMETER(FIntPoint, SourceSize)
 			SHADER_PARAMETER(FIntPoint, TargetSize)
@@ -939,7 +1269,7 @@ namespace UE::MovieGraph::MaskGPU
 		{
 		case EMovieGraphResizeFilter::Box:
 			// Area of overlap with a source pixel, including partial pixels at each end.
-			return FMath::Clamp((Scale + 1.) * .5 - FMath::Abs(Distance), 0., 1.);
+			return FMath::Clamp((Scale + 1.) * .5 - FMath::Abs(Distance), 0., FMath::Min(1., Scale));
 		case EMovieGraphResizeFilter::Bilinear:
 			return FMath::Max(0., 1. - X);
 		case EMovieGraphResizeFilter::Lanczos4:
@@ -953,8 +1283,7 @@ namespace UE::MovieGraph::MaskGPU
 			return FMath::Sin(Angle) / Angle * FMath::Sin(Angle / Radius) / (Angle / Radius);
 		}
 		default:
-			// Mitchell-Netravali family with C=(1-B)/2. Adaptive filters select their
-			// downsampling kernel because TargetWidth is capped at the camera aperture.
+			// Mitchell-Netravali family with C=(1-B)/2.
 			const bool bGaussian = Filter == EMovieGraphResizeFilter::CubicGaussian || Filter == EMovieGraphResizeFilter::AdaptiveSmooth;
 			const double B = bGaussian ? 1. : Filter == EMovieGraphResizeFilter::CubicSharp ? 0. : 1. / 3.;
 			if (X < 1.) { return X*X*((1.5-B)*X - 2.5 + 1.5*B) + 1. - B/3.; }
@@ -970,10 +1299,18 @@ namespace UE::MovieGraph::MaskGPU
 		const bool bPoint = Filter == EMovieGraphResizeFilter::Point;
 		const bool bAdaptiveIdentity = Source == Target &&
 			(Filter == EMovieGraphResizeFilter::AdaptiveSharp || Filter == EMovieGraphResizeFilter::AdaptiveSmooth);
-		double Radius = 2. * Scale;
+		// ImageCore chooses the adaptive kernel separately for each axis. Interpolation
+		// uses its native source-pixel radius; only a reduction widens the footprint.
+		if (Target > Source)
+		{
+			if (Filter == EMovieGraphResizeFilter::AdaptiveSmooth) { Filter = EMovieGraphResizeFilter::CubicMitchell; }
+			else if (Filter == EMovieGraphResizeFilter::AdaptiveSharp) { Filter = EMovieGraphResizeFilter::CubicSharp; }
+		}
+		const double KernelScale = Filter == EMovieGraphResizeFilter::Box ? Scale : FMath::Max(1., Scale);
+		double Radius = 2. * KernelScale;
 		if (Filter == EMovieGraphResizeFilter::Box) { Radius = .5 * (Scale + 1.); }
-		else if (Filter == EMovieGraphResizeFilter::Bilinear) { Radius = Scale; }
-		else if (Filter == EMovieGraphResizeFilter::Lanczos5) { Radius = 2.5 * Scale; }
+		else if (Filter == EMovieGraphResizeFilter::Bilinear) { Radius = KernelScale; }
+		else if (Filter == EMovieGraphResizeFilter::Lanczos5) { Radius = 2.5 * KernelScale; }
 		// In ImageCore's Point downsample each source center contributes to the output pixel containing it.
 		const auto PointBoundary = [Source, Target](int32 D) { return int32((2ll * D * Source + Target - 1) / (2ll * Target)); };
 		for (int32 D = 0; D < Target; ++D)
@@ -986,13 +1323,19 @@ namespace UE::MovieGraph::MaskGPU
 				continue;
 			}
 			const double Center = (D + .5) * Scale - .5;
+			if (bPoint && Target > Source)
+			{
+				Spans.Emplace(FMath::FloorToInt(Center + .5), 1, Weights.Num(), 0);
+				Weights.Add(1.f);
+				continue;
+			}
 			const int32 First = bPoint || bAdaptiveIdentity ? PointBoundary(D) : FMath::CeilToInt(Center - Radius);
 			const int32 End = bPoint || bAdaptiveIdentity ? PointBoundary(D + 1) : FMath::FloorToInt(Center + Radius) + 1;
 			const int32 Offset = Weights.Num();
 			double Sum = 0.;
 			for (int32 S = First; S < End; ++S)
 			{
-				const double W = bPoint || bAdaptiveIdentity ? 1. : KernelWeight(Filter, S - Center, Scale);
+				const double W = bPoint || bAdaptiveIdentity ? 1. : KernelWeight(Filter, S - Center, KernelScale);
 				Weights.Add(float(W));
 				Sum += W;
 			}
@@ -1008,6 +1351,18 @@ namespace UE::MovieGraph::MaskGPU
 	{
 		const FIntPoint FullSource = Resize.SourceRect.Size();
 		const FIntPoint Target = Resize.Target;
+		const FIntRect PacketRegion = Region;
+		const auto Lens = History.Lens;
+		const bool ApplyLens = Lens && Lens->Guide && Lens->Tiles && (Lens->bMotion || Lens->bDOF);
+		if (ApplyLens && Region != FIntRect(FIntPoint::ZeroValue, Target))
+		{
+			// Readback stripes are transport boundaries. Filter with every available tile-overlap pixel.
+			const auto ToTarget = [&](FIntPoint Q) {
+				Q = (Q - Resize.SourceRect.Min).ComponentMax(FIntPoint::ZeroValue).ComponentMin(FullSource);
+				return FIntPoint(int32(int64(Q.X) * Target.X / FullSource.X), int32(int64(Q.Y) * Target.Y / FullSource.Y));
+			};
+			Region = FIntRect(ToTarget(TileOrigin).ComponentMin(Region.Min), ToTarget(TileOrigin + History.Size).ComponentMax(Region.Max));
+		}
 		if (!Resize.Spans)
 		{
 			TArray<FIntVector4> Spans;
@@ -1035,14 +1390,97 @@ namespace UE::MovieGraph::MaskGPU
 		                              : CreateStructuredBuffer(Graph, TEXT("MovieGraphMask.EmptyFields"), TArray<uint32>{0u});
 		P->Fields = Graph.CreateSRV(Buffer);
 		P->Samples = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("MovieGraphMask.Jitter"), Jitter));
-		P->ChannelFields = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("MovieGraphMask.OutputChannels"), Channels));
-		auto* Output = Graph.CreateTexture(
+		const auto Reduce = [&](TConstArrayView<FIntVector4> Fields) {
+			auto* Params = Graph.AllocParameters<FResolveReducedChannelsCS::FParameters>();
+			*Params = *P;
+			Params->ChannelFields = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("MovieGraphMask.OutputChannels"), Fields));
+			auto* Output = Graph.CreateTexture(
 		    FRDGTextureDesc::Create2D(Region.Size(), PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV),
 		    TEXT("MovieGraphMask.ReducedChannels"));
-		P->Reduced = Graph.CreateUAV(Output);
-		FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMaskGPU Reduce coverage to %dx%d", Target.X, Target.Y),
-		                             TShaderMapRef<FResolveReducedChannelsCS>(GetGlobalShaderMap(GMaxRHIFeatureLevel)), P,
-		                             FIntVector(FMath::DivideAndRoundUp(Region.Width(), 8), FMath::DivideAndRoundUp(Region.Height(), 8), 1));
+			Params->Reduced = Graph.CreateUAV(Output);
+			FResolveReducedChannelsCS::FPermutationDomain Permutation;
+			Permutation.Set<FResolveReducedChannelsCS::FStageMembership>(Fields.ContainsByPredicate([](const FIntVector4& F) { return F.Y >= 0; }));
+			FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMaskGPU Reduce coverage to %dx%d", Target.X, Target.Y),
+				TShaderMapRef<FResolveReducedChannelsCS>(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation), Params,
+				FComputeShaderUtils::GetGroupCount(Region.Size(), FIntPoint(8,8)));
+			return Output;
+		};
+		auto* Output = Reduce(Channels);
+		if (ApplyLens)
+		{
+			const auto Map = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+			uint32 Gamma = 0;
+			for (int32 C = 0; C < Channels.Num(); ++C) { Gamma |= (Channels[C].W != 0 ? 1u : 0u) << C; }
+			const auto LateCoverage = [&](int32 Layer) -> FRDGTextureRef {
+				TArray<FIntVector4, TInlineAllocator<4>> Fields;
+				bool Any = false;
+				for (FIntVector4 F : Channels)
+				{
+					const auto Stages = History.LensStageFields[F.X];
+					F.Y = Layer == 1 ? Stages.X : Stages.Y;
+					if (F.Y < 0) { F.X = -1; }
+					else { Any = true; }
+					Fields.Add(F);
+				}
+				return Any ? Reduce(Fields) : nullptr;
+			};
+			const auto Compose = [&](FRDGTextureRef A, FRDGTextureRef B, bool Subtract) {
+				if (!A && !B) { return; }
+				auto* D = Graph.AllocParameters<FMaskLensComposeCS::FParameters>();
+				D->RegionSize = Region.Size();
+				D->GammaLanes = Gamma;
+				D->ComposeFlags = (A ? 1u : 0u) | (B ? 2u : 0u) | (Subtract ? 4u : 0u);
+				D->LateA = A ? A : Output;
+				D->LateB = B ? B : Output;
+				D->CoverageInput = Output;
+				Output = Graph.CreateTexture(Output->Desc, TEXT("MovieGraphMask.TranslucencyCoverage"));
+				D->CoverageOutput = Graph.CreateUAV(Output);
+				FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMask Composite optical stages"), TShaderMapRef<FMaskLensComposeCS>(Map),
+					D, FComputeShaderUtils::GetGroupCount(Region.Size(), FIntPoint(8,8)));
+			};
+			auto* AfterDOF = Lens->bDOF && Lens->bAfterDOF ? LateCoverage(1) : nullptr;
+			auto* AfterMotion = Lens->bAfterMotion ? LateCoverage(2) : nullptr;
+			Compose(AfterDOF, AfterMotion, true);
+			for (uint32 Pass = 1; Pass <= 2; ++Pass)
+			{
+				if (!(Pass == 1 ? Lens->bDOF : Lens->bMotion)) { continue; }
+				FUintVector4 Stages(1, 1, 1, 1);
+				for (int32 C = 0; C < Channels.Num(); ++C)
+				{
+					const uint8 Stage = History.LensStages[Channels[C].X];
+					const bool Late = (Stage == 1 && Pass == 1 && Lens->bAfterDOF) || (Stage == 2 && Lens->bAfterMotion);
+					Stages[C] = Late ? 1 : 0;
+				}
+				if (Stages == FUintVector4(1,1,1,1)) { continue; }
+				const FIntPoint Tiles = FIntPoint::DivideAndRoundUp(Region.Size(), 16);
+				auto* Uniform = Graph.CreateTexture(FRDGTextureDesc::Create2D(Tiles, PF_R32G32_UINT, FClearValueBinding::None,
+					TexCreate_ShaderResource | TexCreate_UAV), TEXT("MovieGraphMask.UniformLensCoverage"));
+				auto* U = Graph.AllocParameters<FMaskLensUniformCS::FParameters>();
+				U->RegionSize = Region.Size(); U->CoverageInput = Output; U->UniformTiles = Graph.CreateUAV(Uniform);
+				FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMask Uniform coverage"), TShaderMapRef<FMaskLensUniformCS>(Map), U, FIntVector(Tiles.X,Tiles.Y,1));
+				auto* F = Graph.AllocParameters<FMaskLensFilterCS::FParameters>();
+				F->GuideSize = Lens->Size; F->TargetSize = Target; F->RegionSize = Region.Size(); F->TargetOrigin = Region.Min;
+				F->GuideUV = History.LensUV; F->LaneStages = Stages; F->LensPass = Pass; F->GammaLanes = Gamma; F->LensSqueeze = Lens->Squeeze;
+				F->LensGuide = Graph.RegisterExternalTexture(Lens->Guide); F->LensTiles = Graph.RegisterExternalTexture(Lens->Tiles);
+				F->CoverageInput = Output; F->CoverageTiles = Uniform;
+				Output = Graph.CreateTexture(Output->Desc, TEXT("MovieGraphMask.OpticalCoverage"));
+				F->CoverageOutput = Graph.CreateUAV(Output);
+				FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMask %s coverage", Pass == 1 ? TEXT("DOF") : TEXT("Motion blur")),
+					TShaderMapRef<FMaskLensFilterCS>(Map), F, FComputeShaderUtils::GetGroupCount(Region.Size(), FIntPoint(8,8)));
+				if (Pass == 1) { Compose(AfterDOF, nullptr, false); }
+			}
+			Compose(AfterMotion, nullptr, false);
+			if (Region != PacketRegion)
+			{
+				auto Desc = Output->Desc; Desc.Extent = PacketRegion.Size();
+				auto* Core = Graph.CreateTexture(Desc, TEXT("MovieGraphMask.OpticalCore"));
+				FRHICopyTextureInfo Copy;
+				Copy.SourcePosition = FIntVector(PacketRegion.Min.X - Region.Min.X, PacketRegion.Min.Y - Region.Min.Y, 0);
+				Copy.Size = FIntVector(PacketRegion.Width(), PacketRegion.Height(), 1);
+				AddCopyTexturePass(Graph, Output, Core, Copy);
+				Output = Core; Region = PacketRegion;
+			}
+		}
 		const uint32 Pixels = Region.Width() * Region.Height();
 		const FIntPoint Capacity(Region.Width(), FMath::DivideAndRoundUp(int32(Pixels + 2), Region.Width()));
 		auto* Packet =
@@ -1224,6 +1662,37 @@ namespace UE::MovieGraph::MaskGPU
 		});
 		FlushRenderingCommands();
 		TestTrue(TEXT("All rows and uniform tile flags match for overlapping fields, a selective override, two batches and partial tiles"), bAllWordsMatch);
+		return true;
+	}
+
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMovieGraphCoverageUpscaleTest, "MovieGraph.Downsample.GPUUpscaleFilters",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	bool FMovieGraphCoverageUpscaleTest::RunTest(const FString&)
+	{
+		using EFilter = FImageCore::EResizeImageFilter;
+		const TPair<EMovieGraphResizeFilter, EFilter> Cases[] = {
+			{EMovieGraphResizeFilter::Point, EFilter::PointSample}, {EMovieGraphResizeFilter::Box, EFilter::Box},
+			{EMovieGraphResizeFilter::Bilinear, EFilter::Bilinear}, {EMovieGraphResizeFilter::AdaptiveSharp, EFilter::AdaptiveSharp},
+			{EMovieGraphResizeFilter::AdaptiveSmooth, EFilter::AdaptiveSmooth}};
+		FLinearColor Source[] = {FLinearColor::Black, FLinearColor::White, FLinearColor::Black, FLinearColor::Black, FLinearColor::White};
+		FLinearColor Expected[13];
+		for (const auto& Filter : Cases)
+		{
+			FImageCore::ResizeImage(FImageView(Source, UE_ARRAY_COUNT(Source), 1), FImageView(Expected, UE_ARRAY_COUNT(Expected), 1), Filter.Value);
+			TArray<FIntVector4> Spans;
+			TArray<float> Weights;
+			AppendFilterAxis(UE_ARRAY_COUNT(Source), UE_ARRAY_COUNT(Expected), Filter.Key, Spans, Weights);
+			for (int32 X = 0; X < Spans.Num(); ++X)
+			{
+				float Value = 0.f;
+				const auto& Span = Spans[X];
+				for (int32 I = 0; I < Span.Y; ++I)
+				{
+					Value += Source[FMath::Clamp(Span.X + I, 0, int32(UE_ARRAY_COUNT(Source)) - 1)].R * Weights[Span.Z + I];
+				}
+				TestEqual(FString::Printf(TEXT("GPU filter %d at pixel %d"), int32(Filter.Key), X), Value, Expected[X].R, 0.0001f);
+			}
+		}
 		return true;
 	}
 
@@ -2328,7 +2797,27 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			bSparse = Lookup.DenseIds.IsEmpty();
 			MinKey = Lookup.MinKey;
 			EntryCount = bSparse ? Lookup.MappedIds.Num() : Lookup.DenseIds.Num();
-			if (bSparse && EntryCount > FCustomMaskHitProxyLookup::MaxDenseEntries) { return; }
+			// MaxDenseEntries bounds the CPU cache. Larger maps are still valid GPU
+			// inputs. A direct table costs one word per key in the span, while the
+			// sorted table costs two words per registered key.
+			if (bSparse && EntryCount > FCustomMaskHitProxyLookup::MaxDenseEntries)
+			{
+				int32 FirstKey = MAX_int32, LastKey = 0;
+				for (const auto& Pair : Lookup.MappedIds)
+				{
+					FirstKey = FMath::Min(FirstKey, Pair.Key);
+					LastKey = FMath::Max(LastKey, Pair.Key);
+				}
+				const int32 Span = LastKey - FirstKey + 1; // HitProxy colors are 24-bit.
+				if (uint32(Span) <= 2u * EntryCount)
+				{
+					bSparse = false;
+					MinKey = FirstKey;
+					EntryCount = Span;
+					Table.Init(NoPrimitiveStencilId, Span);
+					for (const auto& Pair : Lookup.MappedIds) { Table[Pair.Key - FirstKey] = Pair.Value; }
+				}
+			}
 			if (bSparse)
 			{
 				TArray<int32> Keys;
@@ -2341,7 +2830,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 					Table.Add(Lookup.MappedIds.FindChecked(Key));
 				}
 			}
-			else { Table.Append(Lookup.DenseIds); }
+			else if (!Lookup.DenseIds.IsEmpty()) { Table.Append(Lookup.DenseIds); }
 
 			// Index zero is the dictionary miss. Count distinct selections first
 			// so overflow always leaves a complete 16-bit encoding available.
@@ -2409,13 +2898,16 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 	struct FCustomMaskSelectionKey
 	{
 		uint16 Stencil = 0;
+		uint8 LensStage = 0;
+		FPrimitiveComponentId LensPrimitive;
 		TArray<uint8, TInlineAllocator<16>> ChannelBits;
 
 		bool operator==(const FCustomMaskSelectionKey& Other) const = default;
 
 		friend uint32 GetTypeHash(const FCustomMaskSelectionKey& Key)
 		{
-			return FCrc::MemCrc32(Key.ChannelBits.GetData(), Key.ChannelBits.Num(), GetTypeHash(Key.Stencil));
+			const uint32 Base = uint32(Key.Stencil) | (uint32(Key.LensStage) << 16);
+			return FCrc::MemCrc32(Key.ChannelBits.GetData(), Key.ChannelBits.Num(), Key.LensPrimitive.IsValid() ? HashCombineFast(Base, GetTypeHash(Key.LensPrimitive)) : Base);
 		}
 	};
 
@@ -2429,6 +2921,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 
 		bool bBuilt = false;
 		FCustomMaskHitProxyRegistry Registry;
+		bool bLensMaterials = false;
 		bool bSelectionOverflow = false;
 
 		// Keep codes stable across the temporal samples that share an
@@ -2446,12 +2939,14 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 
 		uint16 ResolveSelection(const uint16 BaseId,
 			const FCustomMaskHitProxyAttributes& Attributes, TConstArrayView<FCompiledCustomMask> Masks,
-			TSharedPtr<FCustomMaskMembership>& UpdatedMembership)
+			TSharedPtr<FCustomMaskMembership>& UpdatedMembership, uint8 LensStage = 0, FPrimitiveComponentId Primitive = {})
 		{
 			const uint8 StencilId = static_cast<uint8>(BaseId);
 			FCustomMaskSelectionKey Key;
 			Key.Stencil = BaseId;
-			bool bNeedsNewId = false;
+			Key.LensStage = LensStage;
+			if (LensStage == 1) { Key.LensPrimitive = Primitive; }
+			bool bNeedsNewId = LensStage != 0;
 			for (int32 MaskIndex = 0; MaskIndex < Masks.Num(); ++MaskIndex)
 			{
 				const FCompiledCustomMask& Mask = Masks[MaskIndex];
@@ -2528,6 +3023,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			uint64 Seen = 0;
 			uint16 BaseId = MAX_uint16;
 			uint16 Selection = NoPrimitiveStencilId;
+			uint8 LensStage = 0;
 			FSoftObjectPath Material;
 			TArray<FName> ActorTags, ComponentTags;
 		};
@@ -2621,11 +3117,17 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				const auto* Material = Component->GetMaterial(FMath::Max(0, Slot));
 				const uint16 Base = uint16(FMath::Clamp(Component->CustomDepthStencilValue, 0, 255)) |
 					(Material && IsTranslucentBlendMode(*Material) ? TranslucentStencilFlag : 0);
+				uint8 LensStage = 0;
+				if (bLensMaterials && (Base & TranslucentStencilFlag))
+				{
+					const FMaterialRelevance Relevance = Material->GetRelevance_Concurrent(GMaxRHIShaderPlatform);
+					LensStage = Relevance.bPostMotionBlurTranslucency ? 2 : Relevance.bSeparateTranslucency ? 1 : 0;
+				}
 				// Path selectors follow renames as well as material replacement. A
 				// stencil-only job never constructs paths or inspects either tag array.
 				const FSoftObjectPath Path = bMaterials && Material && (Slot >= 0 || Component->GetNumMaterials() == 1)
 					? FSoftObjectPath(Material) : FSoftObjectPath();
-				if (!bForce && Source.BaseId == Base && Source.Primitive == Primitive && Source.Material == Path &&
+				if (!bForce && Source.BaseId == Base && Source.LensStage == LensStage && Source.Primitive == Primitive && Source.Material == Path &&
 					(!bActorTags || (Actor ? Source.ActorTags == Actor->Tags : Source.ActorTags.IsEmpty())) &&
 					(!bComponentTags || Source.ComponentTags == Component->ComponentTags))
 				{
@@ -2633,6 +3135,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				}
 				bTargetsDirty = true;
 				Source.BaseId = Base;
+				Source.LensStage = LensStage;
 				Source.Primitive = Primitive;
 				Source.Material = Path;
 				if (bActorTags && Actor) { Source.ActorTags = Actor->Tags; }
@@ -2663,7 +3166,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			{
 				auto& Source = Sources[Index];
 				Source.Selection = Masks.IsEmpty() ? Source.BaseId : ResolveSelection(Source.BaseId,
-					{Source.Material, Source.ActorTags, Source.ComponentTags}, Masks, NewMembership);
+					{Source.Material, Source.ActorTags, Source.ComponentTags}, Masks, NewMembership, Source.LensStage, Source.Primitive);
 			}
 			if (NewMembership) { Membership = MoveTemp(NewMembership); }
 			if (bTargetsDirty && bHasSelectiveMasks)
@@ -5699,7 +6202,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				else { ++MaterialPrograms; }
 			}
 		}
-		TestEqual(TEXT("HitProxy, coverage, packing and section-rank compute permutations"), ComputePrograms, 14);
+		TestEqual(TEXT("HitProxy, coverage, packing, section ranks and deferred lens compute permutations"), ComputePrograms, 20);
 		TestEqual(TEXT("Selective section vertex and pixel programs"), MaterialPrograms, 2);
 		return true;
 	}
@@ -5727,7 +6230,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		TestTrue(TEXT("Equal memberships share a code"), Compacted->Table[1] == Compacted->Table[2]);
 		TestTrue(TEXT("Behind-only coverage and stencil zero keep independent codes"),
 			Compacted->Table[1] != Compacted->Table[3] && Compacted->Table[0] != Compacted->Table[4] && Compacted->Table[4] == 0);
-		bool Tile8 = true, Tile16 = true, OutputValid = false;
+		bool Tile8 = false, Tile16 = false, LargePalette = false, LargeRaw = false, OutputValid = false;
 		int32 MaxRGB = 0, MaxAlpha = 0, BehindOnly = 0;
 		ENQUEUE_RENDER_COMMAND(TestCustomMaskTransfer)([&](FRHICommandListImmediate& Cmd)
 		{
@@ -5762,16 +6265,32 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				if (Mapped) { Copy.Unlock(); }
 				return Packet;
 			};
-			for (const int32 Bits : {8,16})
+			const auto CheckSelection = [&](int32 Bits, bool bLarge)
 			{
 				FCustomMaskHitProxyLookup Lookup;
-				for (int32 Id=0; Id<(Bits == 8 ? 18 : 320); ++Id) { Lookup.DenseIds.Add(Id); }
+				const int32 UniqueIds = Bits == 8 ? 18 : 320;
+				const int32 Count = bLarge ? FCustomMaskHitProxyLookup::MaxDenseEntries + 1 : UniqueIds;
+				const int32 First = bLarge ? 0x670000 : 0;
+				const int32 Step = bLarge && Bits == 16 ? 11 : 1;
+				const auto KeyAt = [=](int32 I) { return First + Step * I + int32(bLarge && I >= Count / 2); };
+				for (int32 I=0; I<Count; ++I)
+				{
+					if (bLarge) { Lookup.MappedIds.Add(KeyAt(I), uint16(I % UniqueIds)); }
+					else { Lookup.DenseIds.Add(uint16(I)); }
+				}
 				const auto Encoding = MakeShared<FSelectionEncoding>(Lookup);
+				if (Encoding->Table.IsEmpty() || Encoding->Bits() != Bits || Encoding->bSparse != (Step > 1)) { return false; }
+				if (bLarge && Encoding->Table.Num() != (Step == 1 ? Count + 1 : 2 * Count)) { return false; }
 				const int32 TileCount = SolidTileCount(Size);
 				const auto Capacity = GetProxyPacketExtent(1+(2+8*Bits)*TileCount);
 				for (int32 Y=0; Y<Size.Y; ++Y) for (int32 X=0; X<Size.X; ++X)
 				{
-					const uint32 Key = X<32 ? 3 : X<64 ? ((X+Y)%2 ? 5 : 2) : (X+Y*19)%Lookup.DenseIds.Num();
+					int32 Key = KeyAt(X<32 ? 3 : X<64 ? ((X+Y)%2 ? 5 : 2) : (X+Y*19)%Count);
+					if (bLarge && X >= Size.X - 5)
+					{
+						const int32 Edges[] = {First-1, First, KeyAt(Count/2)-1, KeyAt(Count-1), KeyAt(Count-1)+1};
+						Key = Edges[X - (Size.X - 5)];
+					}
 					Raw[Y*Size.X+X] = FColor(0xff000000u | Key);
 				}
 				Upload();
@@ -5784,10 +6303,15 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				for (int32 Y=0; Valid && Y<Size.Y; ++Y) for (int32 X=0; Valid && X<Size.X; ++X)
 				{
 					const uint32 Code = (Decoded[Y*Stride+X/PerWord].Bits >> ((X%PerWord)*Bits)) & ((1u<<Bits)-1);
-					Valid = Code == Encoding->Table[Raw[Y*Size.X+X].Bits & 0xffffffu];
+					const uint16 Expected = Lookup.Resolve(Raw[Y*Size.X+X].Bits & 0xffffffu);
+					Valid = Bits == 16 ? Code == Expected : Encoding->Palette.IsValidIndex(Code) && Encoding->Palette[Code] == Expected;
 				}
-				(Bits == 8 ? Tile8 : Tile16) = Valid;
-			}
+				return Valid;
+			};
+			Tile8 = CheckSelection(8, false);
+			Tile16 = CheckSelection(16, false);
+			LargePalette = CheckSelection(8, true);
+			LargeRaw = CheckSelection(16, true);
 			auto Lookup = MakeShared<FCustomMaskHitProxyLookup>();
 			for (int32 I=0; I<19; ++I) { Lookup->DenseIds.Add(I); }
 			Lookup->DenseIds[18] = TranslucentStencilFlag | 18;
@@ -5868,6 +6392,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		FlushRenderingCommands();
 		TestTrue(TEXT("8-bit single, binary and raw tiles including cropped edges"),Tile8);
 		TestTrue(TEXT("16-bit single, binary and raw tiles including IDs above 255"),Tile16);
+		TestTrue(TEXT("32,769 clustered HitProxy keys including gaps and the last key resolve on the GPU"), LargePalette);
+		TestTrue(TEXT("32,769 scattered HitProxy keys retain 16-bit selections and distinguish missing keys on the GPU"), LargeRaw);
 		TestTrue(TEXT("GPU output packet validated"),OutputValid);
 		AddInfo(FString::Printf(TEXT("Synthetic Mitchell max byte error RGB=%d alpha=%d behindOnlyPixels=%d"),MaxRGB,MaxAlpha,BehindOnly));
 		TestTrue(TEXT("Mitchell RGB and foreground alpha within one quantization step"),MaxRGB<=1 && MaxAlpha<=1);
@@ -5975,7 +6501,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		};
 
 		static TOptional<FReducedBatchSize> PlanReducedBatch(FIntPoint Size, int32 Lanes, uint32 PreviousPayload,
-			uint64 MembershipBytes, uint64 Budget)
+			uint64 MembershipBytes, uint64 Budget, bool bHostDestination = false)
 		{
 			if (Lanes <= 4 || Size.X <= 0 || Size.Y <= 0) { return {}; }
 			const int64 Pixels = int64(Size.X) * Size.Y;
@@ -5988,12 +6514,24 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			const int64 Interior = FMath::DivideAndRoundUp(Pixels, int64(32)) * Lanes;
 			const int64 Prediction = PreviousPayload == MAX_uint32 ? Headers + Interior + Groups * Pixels / 8 :
 				FMath::Max(Headers + Interior, 2ll + PreviousPayload + PreviousPayload / 8 + Size.X);
-			const int64 Rows = FMath::Max<int64>(GroupSize.Y, FMath::DivideAndRoundUp(FMath::Min(Prediction, DenseWords), int64(Size.X)));
+			int64 Rows = FMath::Max<int64>(GroupSize.Y, FMath::DivideAndRoundUp(FMath::Min(Prediction, DenseWords), int64(Size.X)));
+			const uint64 GroupScratch = 2 * StagingCharge(GroupSize);
+			if (bHostDestination)
+			{
+				// D3D12 copies overflow groups straight to system RAM. Only the source
+				// packet and the two per-group surfaces occupy local memory. A shorter
+				// prefix still preserves every channel via the existing overflow copies.
+				if (MembershipBytes + GroupScratch >= Budget) { return {}; }
+				const uint64 FreePages = AlignDown(Budget - MembershipBytes - GroupScratch, uint64(65536));
+				const uint64 Pitch = Align(uint64(Size.X) * 4, uint64(256));
+				Rows = FMath::Min<int64>(Rows, FMath::Min<uint64>(FreePages / Pitch, GMaxTextureDimensions));
+				if (Rows < GroupSize.Y) { return {}; }
+			}
 			if (Rows > GMaxTextureDimensions) { return {}; }
 			const FIntPoint Prefix(Size.X, int32(Rows));
 			const uint64 Staging = StagingCharge(Prefix);
-			const uint64 Scratch = Staging + 2 * StagingCharge(GroupSize);
-			if (MembershipBytes + Scratch + Staging > Budget) { return {}; }
+			const uint64 Scratch = Staging + GroupScratch;
+			if (MembershipBytes + Scratch + (bHostDestination ? 0 : Staging) > Budget) { return {}; }
 			return FReducedBatchSize{Prefix, Scratch};
 		}
 
@@ -7286,6 +7824,12 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		else { Run(FIntPoint(1920,1080), 39, 46, 7, false, false); }
 		TestFalse(TEXT("A one-MiB budget uses the streaming path"),
 			FCustomMaskDirectReadbackQueue::PlanReducedBatch(FIntPoint(1920,1080), 46, MAX_uint32, 45489600, 1u << 20).IsSet());
+		const uint64 LensStorage = 104660992, LensBudget = 160ull << 20;
+		const auto OpticalBatch = FCustomMaskDirectReadbackQueue::PlanReducedBatch(FIntPoint(1920,1080), 60, MAX_uint32, LensStorage, LensBudget, true);
+		TestTrue(TEXT("Optical samples fit a host-backed batch within the existing local memory budget"),
+			OpticalBatch && LensStorage + OpticalBatch->ScratchBytes <= LensBudget);
+		TestFalse(TEXT("Host destinations cannot bypass the local workspace limit"),
+			FCustomMaskDirectReadbackQueue::PlanReducedBatch(FIntPoint(1920,1080), 60, 100, LensStorage, LensStorage + (1ull << 20), true).IsSet());
 		return true;
 	}
 #endif
@@ -7407,7 +7951,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				return;
 			}
 			CompiledMasks = Masks;
-			bUseAttributeSelectors = Masks->ContainsByPredicate(
+			bUseAttributeSelectors = ParentNode->bDeferredMotionBlur || ParentNode->bDeferredDepthOfField || Masks->ContainsByPredicate(
 				[](const FCompiledCustomMask& Mask) { return Mask.AttributeChannels != 0; });
 			RenderDataIdentifiers.Reset();
 			for (const FCompiledCustomMask& Mask : *Masks)
@@ -7434,10 +7978,18 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			// Validation state belongs to this camera/layer. A second camera may
 			// submit while the first still has samples waiting on the GPU.
 			HitProxyCache = MakeShared<FCustomMaskHitProxyCache>();
+			if (ParentNode->bDeferredMotionBlur || ParentNode->bDeferredDepthOfField)
+			{
+				HitProxyCache->bLensMaterials = true;
+				DeferredLens = FSceneViewExtensions::NewExtension<UE::MovieGraph::MaskGPU::FDeferredLensView>(InRenderer.Get(), InLayer,
+					ParentNode->bDeferredMotionBlur, ParentNode->bDeferredDepthOfField,
+					uint64(FMath::Clamp(CVarSelectionStagingMiB.GetValueOnGameThread(), 1, 4096)) << 20);
+			}
 		}
 
 		virtual void Teardown() override
 		{
+			DeferredLens.Reset();
 			FlushPackedFront();
 			FlushHeldReadbacks();
 			if (bUsedDirectReadback)
@@ -7617,9 +8169,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			// The first foreground submission provides the HitProxy snapshot
 			// used to plan the selective views. Subsequent samples reuse the plan.
 			SelectiveShareCandidates.Reset();
-			LensDistortion.BeginSample();
 			RenderPass(0);
-			LensDistortion.FinishForegroundSubmission();
 			if (!bSelectiveReadbackFailed)
 			{
 				EnsurePassPlan();
@@ -8052,6 +8602,14 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			{
 				GPU.EncodedLookup = Lookup;
 				GPU.Encoding = MakeShared<FSelectionEncoding>(*Lookup);
+				if (!GPU.bReportedLargeLookup && Lookup->MappedIds.Num() > FCustomMaskHitProxyLookup::MaxDenseEntries)
+				{
+					GPU.bReportedLargeLookup = true;
+					UE_LOG(LogMovieGraphCustomMaskGPU, Display,
+						TEXT("[CustomMaskGPU] Stage=LargeHitProxyTable mappedIds=%d layout=%s tableBytes=%llu selectionBits=%d"),
+						Lookup->MappedIds.Num(), GPU.Encoding->bSparse ? TEXT("sparse") : TEXT("dense"),
+						uint64(GPU.Encoding->Table.Num()) * sizeof(uint32), GPU.Encoding->Bits());
+				}
 			}
 			return GPU.Encoding.ToSharedRef();
 		}
@@ -8320,10 +8878,19 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				return;
 			}
 			const FIntRect FullRect(FIntPoint::ZeroValue, RenderTargetSize);
-			if (CurrentPassIndex == 0 && (PassPlan ? PassPlan->NumSelectivePasses > 0 :
-				CompiledMasks->ContainsByPredicate([](const FCompiledCustomMask& Mask) { return Mask.bUseSelectivePass; })))
+			if (DeferredLens)
 			{
-				LensDistortion.ObserveForeground(*InOutFamily, *View);
+				MaskLensProjection = View->ViewMatrices.GetProjectionNoAAMatrix();
+				MaskLensRect = View->UnscaledViewRect;
+				const auto& Tile = InCameraInfo.TilingParams;
+				const int32 Index = (Tile.TileIndexes.Y * Tile.TileCount.X + Tile.TileIndexes.X) * SamplingParams.SpatialSampleCount +
+					SamplingParams.SpatialSampleIndex;
+				CurrentLens = DeferredLens->GetSample(InInitData.TimeData, Tile.TileCount, Tile.TileIndexes, SamplingParams.SpatialSampleIndex);
+				if (!CurrentLens && !bLoggedMissingLens)
+				{
+					bLoggedMissingLens = true;
+					UE_LOG(LogMovieGraphCustomMaskGPU, Warning, TEXT("[CustomMaskGPU] Deferred lens: no matching deferred view on branch '%s', camera '%s', spatial/tile %d. Rendering baseline coverage for this sample."), *LayerData.BranchName.ToString(), *LayerData.CameraName, Index);
+				}
 			}
 			if (GPU.Capture && GPU.Capture->ActiveLayer != INDEX_NONE)
 			{
@@ -8878,7 +9445,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			{
 				return TEXT("renderMode");
 			}
-			return LensDistortion.IsApplied(Family, View) ? TEXT("lensDistortion") : nullptr;
+			return MayDistortHitProxies(Family, View, Camera.ViewActor) ? TEXT("lensDistortion") : nullptr;
 		}
 
 		FSelectiveMaskBounds ProjectSelectivePass(const int32 PassIndex, const FSceneView& View, const FIntRect& FullRect) const
@@ -9688,6 +10255,91 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		mutable FIntPoint ReducedTarget{};
 		mutable FIntPoint ReducedTileOrigin{};
 		mutable TSharedPtr<FCoverageResize> CoverageResize;
+		mutable TSharedPtr<UE::MovieGraph::MaskGPU::FDeferredLensSample> CurrentLens;
+		mutable TArray<uint8> LensStages;
+		mutable TArray<uint8> LensSelectionStages;
+		mutable TArray<FIntPoint> LensPassFields;
+		mutable int32 LensFieldCount = 0;
+		mutable int32 LensMaxFields = 0;
+		mutable uint8 PossibleLateStages = 0;
+		mutable TArray<uint16> BeforeFocusStages;
+		mutable TWeakPtr<UE::MovieGraph::MaskGPU::FDeferredLensSample> LastLensForStages;
+		mutable TSharedPtr<const FCustomMaskHitProxyLookup> LensLookup;
+		mutable FIntRect MaskLensRect{};
+		mutable FMatrix MaskLensProjection = FMatrix::Identity;
+		TSharedPtr<UE::MovieGraph::MaskGPU::FDeferredLensView> DeferredLens;
+		mutable bool bLoggedMissingLens = false;
+
+		void UpdateLensStages() const
+		{
+			if (LensLookup == HitProxyCache->Cache && LastLensForStages.Pin() == CurrentLens) { return; }
+			LastLensForStages = CurrentLens;
+			TArray<uint16> BeforeFocus;
+			if (CurrentLens->AutoBeforeDOF > 0)
+			{
+				for (const auto& Source : HitProxyCache->Sources)
+				{
+					if (Source.LensStage != 1) { continue; }
+					const auto* Component = Source.Binding.Component.Get();
+					if (Component && FVector::DotProduct(Component->Bounds.Origin - CurrentLens->CameraOrigin, CurrentLens->CameraForward) > CurrentLens->AutoBeforeDOF)
+					{
+						BeforeFocus.Add(Source.Selection);
+					}
+				}
+			}
+			if (LensLookup == HitProxyCache->Cache && BeforeFocus == BeforeFocusStages && LensStages.Num() == ReducedFields->FieldCount) { return; }
+			BeforeFocusStages = MoveTemp(BeforeFocus);
+			LensLookup = HitProxyCache->Cache;
+			LensStages.Init(0, ReducedFields->FieldCount);
+			LensFieldCount = ReducedFields->FieldCount;
+			LensMaxFields = LensFieldCount;
+			PossibleLateStages = 0;
+			LensPassFields.Init(FIntPoint(-1,-1), ReducedFields->Passes.Num());
+			LensSelectionStages.Reset();
+			for (const auto& Source : HitProxyCache->Sources)
+			{
+				if (!Source.LensStage) { continue; }
+				if (Source.Selection >= LensSelectionStages.Num()) { LensSelectionStages.SetNumZeroed(Source.Selection + 1); }
+				LensSelectionStages[Source.Selection] = Source.LensStage;
+			}
+			for (uint16 Id : BeforeFocusStages) { LensSelectionStages[Id] = 0; }
+			for (int32 Pass = 0; Pass < ReducedFields->Passes.Num(); ++Pass)
+			{
+				if (Pass == 1) { continue; } // The opaque-only field precedes both native post effects.
+				const auto& Fields = ReducedFields->Passes[Pass];
+				uint8 MixedStages = 0;
+				uint8 PossibleMixed = 0;
+				for (int32 F = 0; F < Fields.Members.Num(); ++F)
+				{
+					const auto Rep = Fields.MaskAndChannel[F];
+					const auto& Mask = (*CompiledMasks)[Rep.X];
+					const uint8 Test = Rep.Y == 3 ? 7 : 1 << Rep.Y;
+					uint8 Stages = (Mask.StencilChannelBits[NoPrimitiveStencilId] & Test) ? 1 : 0;
+					uint8 Possible = Stages;
+					for (const auto& Source : HitProxyCache->Sources)
+					{
+						const bool Translucent = (Source.BaseId & TranslucentStencilFlag) != 0;
+						if (Pass == 0 && Translucent && !Mask.bIncludeTranslucentObjects) { continue; }
+						const uint8 Bits = HitProxyCache->Membership ? HitProxyCache->Membership->ChannelBits[Rep.X][Source.Selection] :
+							Mask.StencilChannelBits[Source.Selection];
+						const uint8 Stage = LensSelectionStages.IsValidIndex(Source.Selection) ? LensSelectionStages[Source.Selection] : 0;
+						if (Bits & Test)
+						{
+							Stages |= 1u << Stage;
+							Possible |= Source.LensStage == 1 ? 3 : 1u << Source.LensStage;
+						}
+					}
+					LensStages[Fields.First + F] = Stages == 2 ? 1 : Stages == 4 ? 2 : (Stages & (Stages - 1)) ? 3 : 0;
+					if (LensStages[Fields.First + F] == 3) { MixedStages |= Stages; }
+					if (Possible & (Possible-1)) { PossibleMixed |= Possible; }
+				}
+				// All mixed channels from this logical draw share at most two bit planes.
+				if (MixedStages & 2) { LensPassFields[Pass].X = LensFieldCount++; }
+				if (MixedStages & 4) { LensPassFields[Pass].Y = LensFieldCount++; }
+				LensMaxFields += int32((PossibleMixed & 2) != 0) + int32((PossibleMixed & 4) != 0);
+				PossibleLateStages |= PossibleMixed;
+			}
+		}
 		mutable FIntRect ReducedRegion{};
 		mutable int32 ReducedTargetFrame = MIN_int32;
 		mutable TSharedPtr<FReducedFieldLayout> ReducedFields;
@@ -9759,7 +10411,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				{
 					SourceRect = Aperture;
 				}
-				Width = Downsample->Resizes() ? FMath::Clamp(Downsample->TargetWidth, 1, Aperture.Width()) : Aperture.Width();
+				Width = Downsample->Resizes() ? FMath::Max(1, Downsample->TargetWidth) : Aperture.Width();
 				Filter = Downsample->BaseFilter;
 			}
 			const double Scale = double(Width) / Aperture.Width();
@@ -9794,25 +10446,25 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			ReducedFrame->Sample = Sample.Copy();
 			ReducedFrame->Sample->BackbufferResolution = ReducedFrame->Sample->AccumulatorResolution = ReducedFrame->Sample->OverscannedResolution =
 			    ReducedTarget;
-			if (Downsample)
+			ReducedFrame->Sample->UnpaddedTileSize = ReducedTarget;
+			ReducedFrame->Sample->OverlappedPad = FIntPoint::ZeroValue;
+			ReducedFrame->Sample->OverlappedOffset = FIntPoint::ZeroValue;
+			ReducedFrame->Sample->CropRectangle = FIntRect();
+			// The stock pipeline dispatches straight to writers. A configured GPU output is
+			// already final there. Custom pipelines consume this aperture before dispatch.
+			const bool bStockOutput = Downsample && GetRenderer()->GetOwningGraph()->GetClass() == UMovieGraphPipeline::StaticClass();
+			if (!bStockOutput && bValidCrop && Aperture != Full && (!Downsample || !Downsample->CropsOverscan()))
 			{
-				// All writers receive finished geometry, even when using the stock pipeline.
-				ReducedFrame->Sample->CropRectangle = FIntRect();
-				ReducedFrame->Sample->OverscanFraction = 0.f;
-				ReducedFrame->Sample->UnpaddedTileSize = ReducedTarget;
-				ReducedFrame->Sample->OverlappedPad = FIntPoint::ZeroValue;
-				ReducedFrame->Sample->OverlappedOffset = FIntPoint::ZeroValue;
-				if (auto* Pipeline = Cast<UCustomMovieGraphPipeline>(GetRenderer()->GetOwningGraph()))
-				{
-					Pipeline->RegisterTransformedOutputs(Time.OutputFrameNumber, RenderDataIdentifiers);
-				}
-			}
-			else if (bValidCrop)
-			{
+				// The aperture is expressed in the pixels actually delivered. Its width lets the
+				// pipeline recognize a resized canvas with retained overscan without resizing it again.
 				const FIntPoint ApertureSize = ScaledSize(Aperture.Size());
 				const auto Min = FIntPoint(FMath::RoundToInt(Aperture.Min.X * Scale), FMath::RoundToInt(Aperture.Min.Y * Scale))
 				                     .ComponentMin(ReducedTarget - ApertureSize);
 				ReducedFrame->Sample->CropRectangle = FIntRect(Min, Min + ApertureSize);
+			}
+			else
+			{
+				ReducedFrame->Sample->OverscanFraction = 0.f;
 			}
 			ReducedFrame->Merger = GetRenderer()->GetOwningGraph()->GetOutputMerger();
 			const int32 Total = FMath::Max(1, Time.TemporalSampleCount) * FMath::Max(1, Time.SpatialSampleCount);
@@ -9820,13 +10472,29 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			const uint64 Budget = DirectReadbacks.GetStagingBudget();
 			const auto BufferSize = Sample.BackbufferResolution;
 			const uint64 FieldBytes = uint64(FMath::DivideAndRoundUp(BufferSize.X, 32)) * (BufferSize.Y + FMath::DivideAndRoundUp(BufferSize.Y, 8)) * 4;
-			const uint64 PerSample = FieldBytes * ReducedFields->FieldCount;
+			if (CurrentLens) { UpdateLensStages(); }
+			const int32 StorageFields = CurrentLens ? (CacheUpdateMode == EMovieGraphCustomMaskGPUCacheUpdateMode::EverySample ?
+				ReducedFields->FieldCount + 2 * ReducedFields->Passes.Num() : LensMaxFields) : ReducedFields->FieldCount;
+			const uint64 PerSample = FieldBytes * StorageFields;
 			// Each capture describes one sample. In-flight compact copies retain that
 			// sample within the queue budget. Workers accumulate at the target size.
 			const uint64 HistoryBudget = Budget * 3 / 5;
+			uint64 LensBytes = 0;
+			if (CurrentLens)
+			{
+				const FIntPoint GuideSize = CurrentLens->Size;
+				const FIntPoint Tiles = FIntPoint::DivideAndRoundUp(GuideSize, 16);
+				const FIntPoint CoverageTiles = FIntPoint::DivideAndRoundUp(ReducedTarget, 16);
+				// Include the compact guide, both tile summaries and the extra ping-pong coverage surface.
+				// The source coverage and packet already belong to the existing reduction reservation.
+				const auto Charge = [](FIntPoint S, uint32 Bpp) { return Align(uint64(S.X) * S.Y * Bpp, uint64(65536)); };
+				const uint32 LateSurfaces = CacheUpdateMode == EMovieGraphCustomMaskGPUCacheUpdateMode::EverySample ? 2 :
+					uint32((PossibleLateStages & 2) != 0) + uint32((PossibleLateStages & 4) != 0);
+				LensBytes = Charge(GuideSize, 8) + 2 * Charge(Tiles, 8) + (1 + LateSurfaces) * Charge(ReducedTarget, 4) + Charge(CoverageTiles, 8);
+			}
 			BatchLimit = 1;
-			ReducedFrame->bStreamFields = PerSample > HistoryBudget || Time.SpatialSampleCount > 1 || Size != BufferSize;
-			ReducedHistoryBytes = ReducedFrame->bStreamFields ? 0 : Align(PerSample, uint64(65536));
+			ReducedFrame->bStreamFields = PerSample > HistoryBudget || PerSample + LensBytes >= Budget || Time.SpatialSampleCount > 1 || Size != BufferSize;
+			ReducedHistoryBytes = LensBytes + (ReducedFrame->bStreamFields ? 0 : Align(PerSample, uint64(65536)));
 			ReducedFrame->bSingleBatch = Total == 1;
 			const int32 Slots = 2 * ReducedFields->FieldCount;
 			if (ReducedFrame->bSingleBatch)
@@ -9880,14 +10548,26 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				CompactEstimate->LastSize = ReducedRegion.Size();
 				CompactEstimate->LastEncodedFrame = Frame;
 			}
-			const auto Plan = DirectReadbacks.PlanReducedBatch(ReducedRegion.Size(), Lanes.Num(), CompactEstimate->PayloadWords.Load(),
-				ReducedHistoryBytes, DirectReadbacks.GetStagingBudget());
+			const uint64 Budget = DirectReadbacks.GetStagingBudget();
+			const uint32 Prediction = CompactEstimate->PayloadWords.Load();
+			auto Plan = DirectReadbacks.PlanReducedBatch(ReducedRegion.Size(), Lanes.Num(), Prediction, ReducedHistoryBytes, Budget);
+			auto Replay = MakeShared<FCustomMaskDirectReadbackQueue::FReducedBatchReplay>();
+			const int32 Groups = FMath::DivideAndRoundUp(Lanes.Num(), 4);
+			if (!Plan && CurrentLens)
+			{
+				Plan = DirectReadbacks.PlanReducedBatch(ReducedRegion.Size(), Lanes.Num(), Prediction, ReducedHistoryBytes, Budget, true);
+				if (!Plan) { return false; }
+				Replay->Overflow = DirectReadbacks.AcquireOverflow(ReducedRegion.Size(), Groups);
+				if (!Replay->Overflow) { return false; }
+			}
+			else if (Plan)
+			{
+				Replay->Overflow = DirectReadbacks.AcquireOverflow(ReducedRegion.Size(), Groups);
+			}
 			if (!Plan) { return false; }
 			CompactEstimate->LastEncodedFrame = Frame;
 			const FIntPoint Prefix = Plan->Prefix;
 
-			auto Replay = MakeShared<FCustomMaskDirectReadbackQueue::FReducedBatchReplay>();
-			Replay->Overflow = DirectReadbacks.AcquireOverflow(ReducedRegion.Size(), FMath::DivideAndRoundUp(Lanes.Num(), 4));
 			const bool bHostOnly = Replay->Overflow.IsValid();
 			Replay->TileOrigin = ReducedTileOrigin;
 			Replay->Jitter = ReducedJitter;
@@ -10021,12 +10701,36 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				}
 				auto History = ReducedHistory.ToSharedRef();
 				const bool Stream = ReducedFrame->bStreamFields;
+				FIntPoint StagePlanes = History->Lens ? LensPassFields[Pass] : FIntPoint(-1,-1);
 				if (Stream)
 				{
 					History = MakeShared<FReducedHistory>();
 					History->Size = ReducedHistory->Size;
 					History->Samples = 1;
 					History->FieldCount = N;
+					History->Lens = ReducedHistory->Lens;
+					History->LensUV = ReducedHistory->LensUV;
+					if (History->Lens)
+					{
+						History->LensStages.Append(ReducedHistory->LensStages.GetData() + Fields.First + I, N);
+						if (!History->LensStages.Contains(3)) { StagePlanes = FIntPoint(-1,-1); }
+						if (StagePlanes.X >= 0) { StagePlanes.X = History->FieldCount++; }
+						if (StagePlanes.Y >= 0) { StagePlanes.Y = History->FieldCount++; }
+						for (uint8 Stage : History->LensStages) { History->LensStageFields.Add(Stage == 3 ? StagePlanes : FIntPoint(-1,-1)); }
+					}
+				}
+				TArray<uint32> StageTable;
+				const int32 StageCount = int32(StagePlanes.X >= 0) + int32(StagePlanes.Y >= 0);
+				if (StageCount && (Stream || I == 0))
+				{
+					StageTable.SetNumZeroed(Codes);
+					for (int32 K = 0; K < Codes; ++K)
+					{
+						const int32 Id = Encoding->Bits() == 8 ? Encoding->Palette[K] : K;
+						const uint8 Stage = LensSelectionStages.IsValidIndex(Id) ? LensSelectionStages[Id] : 0;
+						if (Stage == 1 && StagePlanes.X >= 0) { StageTable[K] = 1; }
+						if (Stage == 2 && StagePlanes.Y >= 0) { StageTable[K] = StagePlanes.X >= 0 ? 2 : 1; }
+					}
 				}
 				TArray<FSectionPlane> Visible;
 				for (const auto& P : Planes)
@@ -10040,8 +10744,13 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 					}
 				ENQUEUE_RENDER_COMMAND(CaptureReducedMaskIDs)([Resources = GPU.Resources, History, Temporal = Stream ? 0 : ReducedJitter.Num() / 2 - 1,
 				                                               First = Stream ? 0 : Fields.First + I, N, Bits = Encoding->Bits(),
-				                                               Table = MoveTemp(Table), Visible = MoveTemp(Visible)](FRHICommandListImmediate& Cmd) {
+				                                               Table = MoveTemp(Table), Visible = MoveTemp(Visible), StageTable = MoveTemp(StageTable),
+				                                               StageFirst = StagePlanes.X >= 0 ? StagePlanes.X : StagePlanes.Y, StageCount](FRHICommandListImmediate& Cmd) {
 					UE::MovieGraph::MaskGPU::CaptureReducedFields(Cmd, *History, Temporal, First, N, Bits, Table, Visible, Resources->Packet);
+					if (!StageTable.IsEmpty())
+					{
+						UE::MovieGraph::MaskGPU::CaptureReducedFields(Cmd, *History, Temporal, StageFirst, StageCount, Bits, StageTable, Visible, Resources->Packet);
+					}
 				});
 				if (Stream)
 				{
@@ -10089,12 +10798,43 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				ReducedHistory->Samples = BatchLimit;
 				ReducedHistory->FieldCount = ReducedFields->FieldCount;
 			}
-			if (!Encoding->Table.Num() || Size != ReducedHistory->Size)
+			if (Size != ReducedHistory->Size)
 			{
-				FailReduction(TEXT("The input size or ID table changed incompatibly during the frame."));
+				const auto& Time = Sample.TraversalContext.Time;
+				const FString Reason = FString::Printf(
+					TEXT("Backbuffer dimensions changed within a mask frame: expected %dx%d, received %dx%d (frame=%d temporal=%d spatial=%d pass=%d)."),
+					ReducedHistory->Size.X, ReducedHistory->Size.Y, Size.X, Size.Y,
+					Time.OutputFrameNumber, Time.TemporalSampleIndex, Time.SpatialSampleIndex, CurrentPassIndex);
+				FailReduction(*Reason);
 				return;
 			}
 			ReducedTileOrigin = Sample.OverlappedOffset;
+			if (ReducedFrame->bStreamFields) { ReducedHistory->Lens.Reset(); }
+			if (CurrentLens && !ReducedHistory->Lens)
+			{
+				UpdateLensStages();
+				ReducedHistory->FieldCount = LensFieldCount;
+				ReducedHistory->Lens = CurrentLens;
+				ReducedHistory->LensStages = LensStages;
+				ReducedHistory->LensStageFields.Init(FIntPoint(-1,-1), ReducedFields->FieldCount);
+				for (int32 Pass = 0; Pass < ReducedFields->Passes.Num(); ++Pass)
+				{
+					const auto& Fields = ReducedFields->Passes[Pass];
+					for (int32 F = Fields.First; F < Fields.First + Fields.Members.Num(); ++F)
+					{
+						if (LensStages[F] == 3) { ReducedHistory->LensStageFields[F] = LensPassFields[Pass]; }
+					}
+				}
+				const FIntRect Crop = CoverageResize->SourceRect;
+				const double SX = CurrentLens->Projection.M[0][0] / MaskLensProjection.M[0][0];
+				const double SY = CurrentLens->Projection.M[1][1] / MaskLensProjection.M[1][1];
+				ReducedHistory->LensUV = FVector4f(
+					SX * Crop.Width() / MaskLensRect.Width(), SY * Crop.Height() / MaskLensRect.Height(),
+					.5 + SX * (double(Crop.Min.X - ReducedTileOrigin.X - MaskLensRect.Min.X) / MaskLensRect.Width() - .5)
+						+ .5 * (CurrentLens->Projection.M[2][0] - SX * MaskLensProjection.M[2][0]),
+					.5 + SY * (double(Crop.Min.Y - ReducedTileOrigin.Y - MaskLensRect.Min.Y) / MaskLensRect.Height() - .5)
+						- .5 * (CurrentLens->Projection.M[2][1] - SY * MaskLensProjection.M[2][1]));
+			}
 			const auto Core = Sample.OverlappedOffset + Sample.OverlappedPad;
 			const auto ToOutput = [&](FIntPoint P) {
 				const FIntRect& Rect = CoverageResize->SourceRect;
@@ -10186,6 +10926,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				}
 			}
 			ReducedJitter.Reset();
+			if (CurrentLens) { ReducedHistory.Reset(); }
 			if (Last)
 			{
 				ReducedFrame->Complete();
@@ -10223,6 +10964,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			TSharedPtr<FGPUMaskResources> Resources;
 			TSharedPtr<const FCustomMaskHitProxyLookup> EncodedLookup;
 			TSharedPtr<const FSelectionEncoding> Encoding;
+			bool bReportedLargeLookup = false;
 			TOptional<FGPUMaskCapture> Capture;
 			TOptional<int32> LayerFrame;
 			const TCHAR* LastPlanResult = TEXT("initial");
@@ -10948,7 +11690,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		mutable bool bVideoMemoryAdapterQueried = false;
 #endif
 		int32 CurrentPassIndex = 0;
-		mutable FCustomMaskLensDistortion LensDistortion;
 		mutable TSharedPtr<const FCustomMaskPassPlan> PassPlan;
 		TSharedPtr<FCustomMaskAccumulationArgs::FMaskCombinationState,
 			ESPMode::ThreadSafe> Combination;
@@ -10964,6 +11705,42 @@ UMovieGraphCustomMaskGPUNode::
 	// Keep it distinct while both versions can be present in one graph.
 	RendererName = TEXT("CustomMaskGPU");
 	RendererSubName = TEXT("DYNAMIC");
+}
+
+static const FName GCustomMaskCameraEffectPins[] =
+{
+	GET_MEMBER_NAME_CHECKED(UMovieGraphCustomMaskGPUNode, bDeferredMotionBlur),
+	GET_MEMBER_NAME_CHECKED(UMovieGraphCustomMaskGPUNode, bDeferredDepthOfField)
+};
+
+void UMovieGraphCustomMaskGPUNode::PostInitProperties()
+{
+	Super::PostInitProperties();
+	// Only newly authored nodes get these default pins. Loaded graphs keep their
+	// saved pin layout, and per-frame evaluated settings do not need graph pins.
+	if (HasAnyFlags(RF_ClassDefaultObject | RF_NeedLoad | RF_NeedPostLoad) || !Cast<UMovieGraphConfig>(GetOuter()))
+	{
+		return;
+	}
+
+	for (const FName PropertyName : GCustomMaskCameraEffectPins)
+	{
+		FMovieGraphPropertyInfo Info;
+		Info.Name = PropertyName;
+		Info.ValueType = EMovieGraphValueType::Bool;
+		ExposedPropertyInfo.AddUnique(Info);
+	}
+}
+
+void UMovieGraphCustomMaskGPUNode::PostDuplicate(EDuplicateMode::Type DuplicateMode)
+{
+	Super::PostDuplicate(DuplicateMode);
+	// Duplication can omit an empty ExposedPropertyInfo array. The actual copied
+	// input pins still tell us which of the two defaults the author kept.
+	ExposedPropertyInfo.RemoveAll([this](const FMovieGraphPropertyInfo& Info)
+	{
+		return MakeArrayView(GCustomMaskCameraEffectPins).Contains(Info.Name) && !GetInputPin(Info.Name);
+	});
 }
 
 FEngineShowFlags
@@ -11127,6 +11904,7 @@ void UMovieGraphCustomMaskGPUNode::SetupImpl(const FMovieGraphRenderPassSetupDat
 	// node per layer. Omit empty layers before the base creates view state,
 	// activates layer modifiers or registers any expected mask outputs.
 	FMovieGraphRenderPassSetupData ActiveSetup;
+	LensPipeline.Reset();
 	ActiveSetup.Renderer = InSetupData.Renderer;
 	for (const FMovieGraphRenderPassLayerData& Layer : InSetupData.Layers)
 	{
@@ -11134,7 +11912,44 @@ void UMovieGraphCustomMaskGPUNode::SetupImpl(const FMovieGraphRenderPassSetupDat
 		if (Node && UE::MoviePipelineExtensions::Private::CustomMaskGPU::HasNamedMasks(*Node))
 		{
 			ActiveSetup.Layers.Add(Layer);
+			if (Node->bDeferredMotionBlur || Node->bDeferredDepthOfField)
+			{
+				LensPipeline = InSetupData.Renderer->GetOwningGraph();
+			}
 		}
 	}
 	Super::SetupImpl(ActiveSetup);
+}
+
+namespace UE::MoviePipelineExtensions::Private
+{
+	struct FLensMaskSubmissions
+	{
+		const UMovieGraphPipeline& Pipeline;
+		TArray<TUniqueFunction<void()>> Masks;
+	};
+
+	static FLensMaskSubmissions* ActiveLensSubmissions = nullptr;
+
+	void RenderScenePassesBeforeLensMasks(UMovieGraphPipeline& Pipeline, TFunctionRef<void()> RenderScenePasses)
+	{
+		check(IsInGameThread());
+		FLensMaskSubmissions Submissions{Pipeline, {}};
+		{
+			TGuardValue<FLensMaskSubmissions*> Scope(ActiveLensSubmissions, &Submissions);
+			RenderScenePasses();
+		}
+		for (auto& RenderMask : Submissions.Masks) { RenderMask(); }
+	}
+}
+
+void UMovieGraphCustomMaskGPUNode::RenderImpl(const FMovieGraphTraversalContext& Context, const FMovieGraphTimeStepData& Time)
+{
+	using UE::MoviePipelineExtensions::Private::ActiveLensSubmissions;
+	if (!Time.bDiscardOutput && ActiveLensSubmissions && LensPipeline.Get() == &ActiveLensSubmissions->Pipeline)
+	{
+		ActiveLensSubmissions->Masks.Add([this, Context, Time] { Super::RenderImpl(Context, Time); });
+		return;
+	}
+	Super::RenderImpl(Context, Time);
 }

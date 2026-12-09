@@ -2,15 +2,457 @@
 
 #pragma once
 
-#include "Graph/MovieGraphCustomMaskGPUNode.h"
+#include "Graph/Nodes/MovieGraphImagePassBaseNode.h"
+#include "PrimitiveComponentId.h"
 #include "MovieGraphCustomMaskNode.generated.h"
 
-UENUM(BlueprintType)
+// Shared by MovieGraphCustomMaskNode (CPU) and MovieGraphCustomMaskGPUNode (GPU).
+// MovieGraphCustomMaskNode.h/.cpp own mask selectors, HitProxy signature timing and ID
+// tables, jitter, crop/overscan and output payloads. Changes affect both renderers:
+// check both .cpp files and both layer cadences. Each pass owns its cache and in-flight work.
+
+DECLARE_LOG_CATEGORY_EXTERN(LogMovieGraphCustomMask, Log, All);
+
+class UMaterialInterface;
+class UPrimitiveComponent;
+enum class EMovieGraphImageTransformMode : uint8;
+enum class EMovieGraphResizeFilter : uint8;
+
+namespace UE::MovieGraph::DefaultRenderer { struct FCameraInfo; }
+namespace UE::MovieGraph { struct FMovieGraphSampleState; struct IMovieGraphOutputMerger; }
+class UMovieGraphDefaultRenderer;
+class UMovieGraphRenderLayerSubsystem;
+
+/** Stencil ID expressions for the three output channels. */
+USTRUCT(BlueprintType)
+struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskStencilIds
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stencil IDs", DisplayName = "R", meta = (ToolTip = "Comma-separated IDs and inclusive ranges, for example: 1,2,5,10-50"))
+	FString Red;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stencil IDs", DisplayName = "G", meta = (ToolTip = "Comma-separated IDs and inclusive ranges, for example: 1,2,5,10-50"))
+	FString Green;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stencil IDs", DisplayName = "B", meta = (ToolTip = "Comma-separated IDs and inclusive ranges, for example: 1,2,5,10-50"))
+	FString Blue;
+};
+
+/** Material assets to match against the material in the HitProxy's section. */
+USTRUCT(BlueprintType)
+struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskMaterials
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Materials", DisplayName = "R")
+	TArray<TSoftObjectPtr<UMaterialInterface>> Red;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Materials", DisplayName = "G")
+	TArray<TSoftObjectPtr<UMaterialInterface>> Green;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Materials", DisplayName = "B")
+	TArray<TSoftObjectPtr<UMaterialInterface>> Blue;
+};
+
+/** Actor or component tag patterns. They use the same syntax and RGB layout. */
+USTRUCT(BlueprintType)
+struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskTags
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tags", DisplayName = "R", meta = (MultiLine = true, ToolTip = "One tag per line. * matches zero or more characters."))
+	FString Red;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tags", DisplayName = "G", meta = (MultiLine = true, ToolTip = "One tag per line. * matches zero or more characters."))
+	FString Green;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tags", DisplayName = "B", meta = (MultiLine = true, ToolTip = "One tag per line. * matches zero or more characters."))
+	FString Blue;
+};
+
+/**
+ * Defines one packed RGB mask output. Each channel includes any HitProxy
+ * matching any enabled selector.
+ */
+USTRUCT(BlueprintType)
+struct MOVIERENDERPIPELINEEXTENSIONS_API
+	FMovieGraphCustomMaskDefinition
+{
+	GENERATED_BODY()
+
+	/** Unique name used as the render pass sub-resource and filename token. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
+	FString MaskName = TEXT("Mask");
+
+	/** Include the registered target even when its visible material is translucent. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
+	bool bIncludeTranslucentObjects = true;
+
+	/** Add registered targets behind translucent foregrounds to RGB; keep them out of alpha. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask")
+	bool bIncludeBehindTranslucency = false;
+
+	/** Recover targets behind other translucent surfaces while keeping opaque blockers in the depth test. Compatible masks can share a draw. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (EditCondition = "bIncludeBehindTranslucency"))
+	bool bUseSelectivePass = false;
+
+	// Each enable flag lives next to its struct so UE displays it in the
+	// struct's header, like the Masks override. The compiler also checks
+	// these flags so disabled selectors can retain their values in presets.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
+	bool bEnableStencilIds = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Custom Stencil ID", meta = (EditCondition = "bEnableStencilIds"))
+	FMovieGraphCustomMaskStencilIds StencilIds;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
+	bool bEnableMaterials = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Material", meta = (EditCondition = "bEnableMaterials"))
+	FMovieGraphCustomMaskMaterials Materials;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
+	bool bEnableActorTags = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Actor Tag", meta = (EditCondition = "bEnableActorTags"))
+	FMovieGraphCustomMaskTags ActorTags;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", meta = (InlineEditConditionToggle))
+	bool bEnableComponentTags = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mask", DisplayName = "Component Tag", meta = (EditCondition = "bEnableComponentTags"))
+	FMovieGraphCustomMaskTags ComponentTags;
+};
+
+/**
+ * A struct-valued MRG variable can carry the entire array. UE 5.7's
+ * Promote to Variable action strips the container type from an array pin.
+ */
+USTRUCT(BlueprintType)
+struct MOVIERENDERPIPELINEEXTENSIONS_API FMovieGraphCustomMaskList
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Masks", meta = (TitleProperty = "MaskName"))
+	TArray<FMovieGraphCustomMaskDefinition> Masks;
+};
+
+namespace UE::MoviePipelineExtensions::Private
+{
+	constexpr int32 NumStencilValues = 256;
+	constexpr uint16 TranslucentStencilFlag = 0x100;
+	constexpr uint16 NoPrimitiveStencilId = 0x200;
+	// The high bit of the compact header records extra coverage IDs. Keep
+	// the all-ones header available as its uninitialized sentinel.
+	constexpr uint16 CompactIdMask = 0x7fff;
+
+	struct FCustomMaskJitter
+	{
+		int32 FrameIndex = 0;
+		FVector2f Offset = FVector2f::ZeroVector;
+	};
+
+	FCustomMaskJitter GetStableGraphJitter(int32 Frame, int32 TemporalIndex, int32 TemporalCount, int32 SpatialIndex, int32 SpatialCount);
+
+	// This is the extension point for new HitProxy selectors. Match attributes
+	// during cache refresh and keep UObject access out of the pixel workers.
+	struct FCustomMaskHitProxyAttributes
+	{
+		FSoftObjectPath Material;
+		TConstArrayView<FName> ActorTags;
+		TConstArrayView<FName> ComponentTags;
+	};
+
+	struct FCompiledCustomMaskTags
+	{
+		TSet<FName> Exact;
+		TArray<FString> Wildcards;
+
+		void Compile(const FString& Input);
+		bool IsEmpty() const { return Exact.IsEmpty() && Wildcards.IsEmpty(); }
+		static bool MatchesWildcard(const FStringView Tag, const FStringView Pattern);
+		bool Matches(TConstArrayView<FName> Tags) const;
+	};
+
+	struct FCompiledCustomMaskChannel
+	{
+		TSet<FSoftObjectPath> Materials;
+		FCompiledCustomMaskTags ActorTags;
+		FCompiledCustomMaskTags ComponentTags;
+
+		bool UsesAttributes() const
+		{
+			return !Materials.IsEmpty() || !ActorTags.IsEmpty() || !ComponentTags.IsEmpty();
+		}
+
+		bool MatchesAttributes(const FCustomMaskHitProxyAttributes& Attributes) const
+		{
+			return Materials.Contains(Attributes.Material) ||
+				ActorTags.Matches(Attributes.ActorTags) ||
+				ComponentTags.Matches(Attributes.ComponentTags);
+		}
+	};
+
+	struct FCompiledCustomMask
+	{
+		FString Name;
+		bool bIncludeTranslucentObjects = true;
+		bool bIncludeBehindTranslucency = false;
+		bool bUseSelectivePass = false;
+		// Index by the accumulator's compact ID. Both blend modes share the
+		// same RGB selection, and the no-primitive sentinel stays unselected.
+		uint8 StencilChannelBits[NoPrimitiveStencilId + 1] = {};
+		FCompiledCustomMaskChannel Channels[3];
+		uint8 AttributeChannels = 0;
+
+		uint8 GetChannelBits(const uint8 StencilId, const FCustomMaskHitProxyAttributes& Attributes) const
+		{
+			uint8 Bits = StencilChannelBits[StencilId];
+			const uint8 Remaining = AttributeChannels & ~Bits;
+			if (Remaining == 0)
+			{
+				return Bits;
+			}
+			for (int32 Index = 0; Index < UE_ARRAY_COUNT(Channels); ++Index)
+			{
+				const uint8 ChannelBit = uint8(1 << Index);
+				if ((Remaining & ChannelBit) && Channels[Index].MatchesAttributes(Attributes))
+				{
+					Bits |= ChannelBit;
+				}
+			}
+			return Bits;
+		}
+
+		bool HasSameStencilChannels(const FCompiledCustomMask& Other) const
+		{
+			return FMemory::Memcmp(StencilChannelBits, Other.StencilChannelBits, NumStencilValues) == 0;
+		}
+	};
+
+	struct FCustomMaskMembership
+	{
+		// One immutable, dense table per logical output makes RGB extraction
+		// as cheap as the existing stencil-only path.
+		TArray<TArray<uint8>> ChannelBits;
+	};
+
+	struct FCustomMaskLists
+	{
+		template <typename NodeType>
+		explicit FCustomMaskLists(const NodeType& Node)
+		{
+			if (Node.bOverride_Masks) { Masks = Node.Masks; }
+			if (Node.bOverride_AdditionalMasks) { AdditionalMasks = Node.AdditionalMasks.Masks; }
+		}
+
+		bool HasNamedMasks() const;
+		void Evaluate(TArray<FText>& Errors, TArray<FCompiledCustomMask>* OutMasks = nullptr) const;
+	private:
+		TConstArrayView<FMovieGraphCustomMaskDefinition> Masks;
+		TConstArrayView<FMovieGraphCustomMaskDefinition> AdditionalMasks;
+	};
+
+	struct FCustomMaskHitProxyLookup
+	{
+		// The direct table is bounded per immutable snapshot. A very sparse
+		// color range keeps its hash map, even with a 24-bit HitProxy key.
+		static constexpr int32 MaxDenseEntries = 32768;
+		TMap<int32, uint16> MappedIds;
+		TArray<uint16> DenseIds;
+		TSharedPtr<const FCustomMaskMembership> Membership;
+		int32 MinKey = 0;
+
+		FORCEINLINE uint16 Resolve(const int32 Key) const
+		{
+			if (!DenseIds.IsEmpty())
+			{
+				const uint32 Index = static_cast<uint32>(Key - MinKey);
+				return Index < static_cast<uint32>(DenseIds.Num()) ? DenseIds.GetData()[Index] : NoPrimitiveStencilId;
+			}
+			const uint16* Id = MappedIds.Find(Key);
+			return Id ? *Id : NoPrimitiveStencilId;
+		}
+	};
+
+	// Set the cadence once the shot's render layers exist. Take the signature after the
+	// active layer has submitted its first view, when UE has applied visibility changes.
+	struct FCustomMaskHitProxyRegistry
+	{
+		void BeginTemporal(UMovieGraphRenderLayerSubsystem* Layers);
+		bool ChecksEachTemporal() const { return bMultipleLayers; }
+		bool HasChanged(const FMovieGraphTimeStepData& Time, int32& Checks, double& CheckMs);
+	private:
+		TOptional<int32> CheckedFrame;
+		int32 CheckedTemporal = INDEX_NONE;
+		TOptional<uint64> LastSignature;
+		bool bCheckedDiscardedSample = false;
+		bool bMultipleLayers = false;
+	};
+
+	// CPU Selective projection needs a component index. GPU lens processing needs
+	// per-stage keys. Compile each variant so a CPU cache pays for neither GPU
+	// material queries nor larger selection keys, and a GPU cache builds no component index.
+	struct FCustomMaskCPUBindings
+	{
+		struct FCustomMaskSelectionKey
+		{
+			uint16 Stencil = 0;
+			TArray<uint8, TInlineAllocator<16>> ChannelBits;
+
+			bool operator==(const FCustomMaskSelectionKey& Other) const = default;
+
+			friend uint32 GetTypeHash(const FCustomMaskSelectionKey& Key)
+			{
+				return FCrc::MemCrc32(Key.ChannelBits.GetData(), Key.ChannelBits.Num(), GetTypeHash(Key.Stencil));
+			}
+		};
+		TMap<FPrimitiveComponentId, TWeakObjectPtr<const UPrimitiveComponent>> ComponentsById;
+	};
+	struct FCustomMaskGPUBindings
+	{
+		struct FCustomMaskSelectionKey
+		{
+			uint16 Stencil = 0;
+			uint8 LensStage = 0;
+			FPrimitiveComponentId LensPrimitive;
+			TArray<uint8, TInlineAllocator<16>> ChannelBits;
+
+			bool operator==(const FCustomMaskSelectionKey& Other) const = default;
+
+			friend uint32 GetTypeHash(const FCustomMaskSelectionKey& Key)
+			{
+				const uint32 Base = uint32(Key.Stencil) | (uint32(Key.LensStage) << 16);
+				return FCrc::MemCrc32(Key.ChannelBits.GetData(), Key.ChannelBits.Num(), Key.LensPrimitive.IsValid() ? HashCombineFast(Base, GetTypeHash(Key.LensPrimitive)) : Base);
+			}
+		};
+		bool bLensMaterials = false;
+	};
+
+	struct FCustomMaskCacheStats
+	{
+		double CheckMs = 0, PublishMs = 0;
+		int32 SignatureChecks = 0, LookupUpdates = 0, TargetUpdates = 0;
+	};
+
+	// Owned by one camera/layer/pass. The common binding walk is instantiated
+	// for both renderers in MovieGraphCustomMaskNode.cpp.
+	template<typename RendererBindings>
+	struct TCustomMaskHitProxyCache
+	{
+		RendererBindings Renderer;
+		TSharedPtr<const FCustomMaskHitProxyLookup> Cache;
+		TMap<int32, TSet<FPrimitiveComponentId>> SelectivePrimitives;
+		TSet<FPrimitiveComponentId> OpaquePrimitives;
+		TArray<TSet<FPrimitiveComponentId>> AttributeTargets;
+
+		bool bBuilt = false;
+		FCustomMaskHitProxyRegistry Registry;
+		bool bSelectionOverflow = false;
+		TSharedPtr<const FCustomMaskMembership> Membership;
+		// A HitProxy color indexes UE's sparse registry, not an object's lifetime.
+		// Several colors (and new colors after a respawn) can name the same section.
+		// Keep the expensive selector result per binding, independently of slot churn.
+		struct FBinding
+		{
+			TWeakObjectPtr<const UPrimitiveComponent> Component;
+			TWeakObjectPtr<const AActor> Actor;
+			int32 Slot;
+			bool operator==(const FBinding&) const = default;
+			friend uint32 GetTypeHash(const FBinding& B)
+			{
+				return HashCombineFast(HashCombineFast(GetTypeHash(B.Component), GetTypeHash(B.Actor)), GetTypeHash(B.Slot));
+			}
+		};
+		struct FSource
+		{
+			FBinding Binding;
+			FPrimitiveComponentId Primitive;
+			uint64 Seen = 0;
+			uint16 BaseId = MAX_uint16;
+			uint16 Selection = NoPrimitiveStencilId;
+			uint8 LensStage = 0;
+			FSoftObjectPath Material;
+			TArray<FName> ActorTags, ComponentTags;
+		};
+		struct FSlot
+		{
+			int32 Index, Source;
+			bool operator==(const FSlot&) const = default;
+		};
+		TSparseArray<FSource> Sources;
+		uint64 TargetRevision = 0;
+
+		void BeginTemporal(const FMovieGraphTimeStepData& Time, UMovieGraphRenderLayerSubsystem* Layers);
+		void Refresh(const FMovieGraphTimeStepData& Time, TConstArrayView<FCompiledCustomMask> Masks,
+			bool bUseAttributes, FCustomMaskCacheStats& Stats);
+		void UpdateFromHitProxies(TConstArrayView<FCompiledCustomMask> Masks, bool bUseAttributes, bool bForce,
+			double& CheckMs, double& PublishMs, int32& LookupUpdates, int32& TargetUpdates);
+	private:
+		static constexpr bool bForGPU = std::is_same_v<RendererBindings, FCustomMaskGPUBindings>;
+		using FCustomMaskSelectionKey = typename RendererBindings::FCustomMaskSelectionKey;
+		// Keep codes stable across the temporal samples that share an
+		// accumulator. Workers pin their immutable lookup and channel tables.
+		TMap<FCustomMaskSelectionKey, uint16> SelectionIds;
+		uint16 NextOrdinal[2] = { NoPrimitiveStencilId, NoPrimitiveStencilId };
+		TMap<FBinding, int32> SourceIndices;
+		TArray<FSlot> Slots, ScratchSlots;
+		TArray<int32> ChangedSources;
+		uint64 Epoch = 0;
+		bool bHasSelectiveMasks = false;
+		bool bMaterials = false, bActorTags = false, bComponentTags = false;
+
+		TOptional<int32> SelectionFrame;
+		bool bCompactOnChange = false;
+
+		uint16 ResolveSelection(uint16 BaseId, const FCustomMaskHitProxyAttributes& Attributes,
+			TConstArrayView<FCompiledCustomMask> Masks, TSharedPtr<FCustomMaskMembership>& UpdatedMembership,
+			uint8 LensStage, FPrimitiveComponentId Primitive);
+	};
+
+	/** Per camera/layer. Shared by both mask passes, independent of the Beauty view. */
+	struct FCustomMaskRenderGeometry
+	{
+		struct FDownsample
+		{
+			EMovieGraphImageTransformMode Mode;
+			int32 TargetWidth;
+			EMovieGraphResizeFilter BaseFilter;
+			bool CropsOverscan() const;
+			bool Resizes() const;
+		};
+
+		void Prepare(const FMovieGraphTimeStepData& Time, const UMovieGraphImagePassBaseNode& Settings,
+			const UMovieGraphDefaultRenderer& Renderer, int32 CameraIndex);
+		void ApplyToCamera(MovieGraph::DefaultRenderer::FCameraInfo& Camera, FIntPoint GraphBackbuffer) const;
+		void ApplyToSample(MovieGraph::FMovieGraphSampleState& Sample) const;
+
+		const FDownsample* GetGlobalDownsample() const { return GlobalDownsample.IsSet() ? &GlobalDownsample.GetValue() : nullptr; }
+		bool UsesAperture() const { return GlobalDownsample.IsSet() ? GlobalDownsample->CropsOverscan() : bLegacyCameraOverscan.IsSet() && !bLegacyCameraOverscan.GetValue(); }
+		float ApertureFOV = 0.f;
+		FIntPoint FullSize = FIntPoint::ZeroValue;
+		FIntPoint BackbufferSize = FIntPoint::ZeroValue;
+	private:
+		TOptional<FDownsample> GlobalDownsample;
+		TOptional<bool> bLegacyCameraOverscan;
+		TOptional<int32> SettingsFrame;
+		bool bDiscardedSettings = false;
+		FIntPoint TileSize = FIntPoint::ZeroValue;
+		FIntPoint TilePad = FIntPoint::ZeroValue;
+		mutable bool bLoggedGeometry = false;
+	};
+
+	void SubmitCustomMask(MovieGraph::IMovieGraphOutputMerger& OutputMerger, const MovieGraph::FMovieGraphSampleState& Sample,
+		const FString& MaskName, FIntPoint Size, TArray64<FColor>&& Pixels);
+	void RemoveLegacyCachePin(UMovieGraphNode& Node);
+}
+
+// Kept for serialized graph variables that reference the former CacheUpdateMode pin.
+UENUM(BlueprintType, meta=(Deprecated, DeprecationMessage="HitProxy cache timing is automatic."))
 enum class EMovieGraphCustomMaskCacheUpdateMode : uint8
 {
-	/** Refresh scene and material lookup data after each rendered sample. */
 	EverySample UMETA(DisplayName = "Every Sample"),
-	/** Check HitProxy pointers and IDs once per output frame. Keep the serialized name for existing presets. */
 	OncePerRenderJob UMETA(DisplayName = "On Mapping Change")
 };
 
@@ -30,6 +472,7 @@ class MOVIERENDERPIPELINEEXTENSIONS_API
 
 public:
 	UMovieGraphCustomMaskNode();
+	virtual void PostLoad() override;
 
 	virtual FEngineShowFlags GetShowFlags() const override;
 	virtual EViewModeIndex GetViewModeIndex() const override;
@@ -88,9 +531,6 @@ public:
 	uint8 bOverride_bSkipRenderingDuringWarmUp : 1;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
-	uint8 bOverride_CacheUpdateMode : 1;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
 	uint8 bOverride_ReadbackSlots : 1;
 
 	/**
@@ -129,11 +569,4 @@ public:
 	/** Skip the sample pass when Movie Render Graph discards warm-up output. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (EditCondition = "bOverride_bSkipRenderingDuringWarmUp"))
 	bool bSkipRenderingDuringWarmUp = true;
-
-	/**
-	 * On Mapping Change checks HitProxy pointers and IDs once per output frame and reuses unchanged bindings.
-	 * Use Every Sample for animated stencil, material or tag values, or when HitProxy IDs change within a frame.
-	 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (EditCondition = "bOverride_CacheUpdateMode"))
-	EMovieGraphCustomMaskCacheUpdateMode CacheUpdateMode = EMovieGraphCustomMaskCacheUpdateMode::OncePerRenderJob;
 };

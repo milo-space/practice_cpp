@@ -2,18 +2,31 @@
 
 #include "Graph/MovieGraphCustomMaskNode.h"
 
+// Shared by MovieGraphCustomMaskNode (CPU) and MovieGraphCustomMaskGPUNode (GPU).
+// MovieGraphCustomMaskNode.h/.cpp own mask selectors, HitProxy signature timing and ID
+// tables, jitter, crop/overscan and output payloads. Changes affect both renderers:
+// check both .cpp files and both layer cadences. Each pass owns its cache and in-flight work.
+
 #include "Algo/BinarySearch.h"
 #include "Async/ParallelFor.h"
 #include "CanvasTypes.h"
+#include "Camera/CameraActor.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Containers/Queue.h"
 #include "Engine/StaticMesh.h"
 #include "StaticMeshResources.h"
 #include "EngineUtils.h"
+#include "Engine/World.h"
+#include "Graph/MovieGraphBlueprintLibrary.h"
+#include "Graph/MovieGraphConfig.h"
+#include "Graph/MovieGraphDownsampleNode.h"
+#include "Graph/MovieGraphPin.h"
+#include "Graph/MovieGraphRenderLayerSubsystem.h"
 #include "Graph/MovieGraphPipeline.h"
 #include "Graph/Renderers/MovieGraphDeferredPass.h"
 #include "GameFramework/Actor.h"
+#include "Hash/xxhash.h"
 #include "HitProxies.h"
 #include "ImagePixelData.h"
 #include "ImageWriteQueue.h"
@@ -39,6 +52,7 @@
 #include "RenderingThread.h"
 #include "RHIGPUReadback.h"
 #include "String/LexFromString.h"
+#include "UObject/UnrealType.h"
 #include <algorithm>
 
 #if PLATFORM_WINDOWS
@@ -57,17 +71,809 @@ THIRD_PARTY_INCLUDES_END
 
 extern ENGINE_API const TSparseArray<HHitProxy*>& GetAllHitProxies();
 
+DEFINE_LOG_CATEGORY(LogMovieGraphCustomMask);
+
+namespace UE::MoviePipelineExtensions::Private
+{
+	void FCustomMaskHitProxyRegistry::BeginTemporal(UMovieGraphRenderLayerSubsystem* Layers)
+	{
+		// MRG registers enabled render layers after pass setup, before applying their
+		// modifiers. This O(1) count includes a layer that renders only Beauty, and
+		// counts multiple cameras or render passes on the same layer only once.
+		const bool bNowMultiple = Layers && Layers->GetRenderLayers().Num() > 1;
+		if (bMultipleLayers != bNowMultiple)
+		{
+			bMultipleLayers = bNowMultiple;
+			CheckedFrame.Reset();
+		}
+	}
+
+	bool FCustomMaskHitProxyRegistry::HasChanged(const FMovieGraphTimeStepData& Time, int32& Checks, double& CheckMs)
+	{
+		check(IsInGameThread());
+		if (CheckedFrame.IsSet() && CheckedFrame.GetValue() == Time.OutputFrameNumber && bCheckedDiscardedSample == Time.bDiscardOutput &&
+			(!bMultipleLayers || CheckedTemporal == Time.TemporalSampleIndex))
+		{
+			return false;
+		}
+		const double Start = FPlatformTime::Seconds();
+		CheckedFrame = Time.OutputFrameNumber;
+		CheckedTemporal = Time.TemporalSampleIndex;
+		bCheckedDiscardedSample = Time.bDiscardOutput;
+		++Checks;
+		FXxHash64Builder Hash;
+		// HHitProxy's ID is its sparse registry index. Include every allocated pair,
+		// even for proxy types that do not currently participate in a mask.
+		uint64 Pairs[64];
+		int32 NumWords = 0;
+		for (auto It = GetAllHitProxies().CreateConstIterator(); It; ++It)
+		{
+			Pairs[NumWords++] = reinterpret_cast<UPTRINT>(*It);
+			Pairs[NumWords++] = uint64(It.GetIndex());
+			if (NumWords == UE_ARRAY_COUNT(Pairs))
+			{
+				Hash.Update(Pairs, sizeof(Pairs));
+				NumWords = 0;
+			}
+		}
+		Hash.Update(Pairs, sizeof(uint64) * NumWords);
+		const uint64 Signature = Hash.Finalize().Hash;
+		const bool bChanged = !LastSignature.IsSet() || LastSignature.GetValue() != Signature;
+		LastSignature = Signature;
+		CheckMs += (FPlatformTime::Seconds() - Start) * 1000.;
+		return bChanged;
+	}
+
+	static TAutoConsoleVariable<int32> CVarCustomMaskOverscan(
+		TEXT("r.MovieGraph.CustomMask.Overscan"), 0,
+		TEXT("Used without a Globals Image Downsample node: 0 renders the camera aperture, 1 follows camera/graph overscan. Read once per shot."));
+
+	bool FCustomMaskRenderGeometry::FDownsample::CropsOverscan() const
+	{
+		return Mode == EMovieGraphImageTransformMode::CropOverscanOnly || Mode == EMovieGraphImageTransformMode::CropAndResize;
+	}
+
+	bool FCustomMaskRenderGeometry::FDownsample::Resizes() const
+	{
+		return Mode == EMovieGraphImageTransformMode::ResizePreserveOverscan || Mode == EMovieGraphImageTransformMode::CropAndResize;
+	}
+
+	void FCustomMaskRenderGeometry::Prepare(const FMovieGraphTimeStepData& Time, const UMovieGraphImagePassBaseNode& Settings,
+		const UMovieGraphDefaultRenderer& Renderer, const int32 CameraIndex)
+	{
+		if (!bLegacyCameraOverscan.IsSet())
+		{
+			bLegacyCameraOverscan = CVarCustomMaskOverscan.GetValueOnGameThread() != 0;
+		}
+		// Decide before allocating any HitProxy target. All foreground, background and
+		// selective views of an output frame must agree on the canvas and projection.
+		if (!SettingsFrame.IsSet() || SettingsFrame.GetValue() != Time.OutputFrameNumber || bDiscardedSettings != Time.bDiscardOutput)
+		{
+			const bool bWasAperture = UsesAperture();
+			const auto* Node = Time.EvaluatedConfig->GetSettingForBranch<UMovieGraphDownsampleNode>(UMovieGraphNode::GlobalsPinName, false);
+			if (Node)
+			{
+				const auto& Global = Node->DownsampleSettings;
+				GlobalDownsample = FDownsample{ Global.TransformMode, Global.TargetWidth, Global.BaseFilter };
+			}
+			else
+			{
+				GlobalDownsample.Reset();
+			}
+			if (UsesAperture() != bWasAperture) { bLoggedGeometry = false; }
+			SettingsFrame = Time.OutputFrameNumber;
+			bDiscardedSettings = Time.bDiscardOutput;
+		}
+		if (!UsesAperture()) { return; }
+
+		auto Camera = Renderer.GetCameraInfo(CameraIndex);
+		const float Aspect = Camera.bAllowCameraAspectRatio && Camera.ViewInfo.bConstrainAspectRatio ? Camera.ViewInfo.AspectRatio : 0.f;
+		// GetOverscannedResolution(Config, 0) can still reapply a global override.
+		FullSize = UMovieGraphBlueprintLibrary::GetDesiredOutputResolution(Time.EvaluatedConfig, Aspect);
+		Camera.ViewInfo.ClearOverscan();
+		ApertureFOV = Camera.ViewInfo.FOV;
+
+		// Match the native zero-overscan deferred pass, including UE's separate
+		// rounding for tile overlap and padded render-target size.
+		TileSize = FIntPoint::DivideAndRoundUp(FullSize, Settings.GetTileCount());
+		const float Overlap = Settings.GetTileOverlapPercentage() / 100.f;
+		TilePad = FIntPoint(FMath::CeilToInt(TileSize.X * Overlap), FMath::CeilToInt(TileSize.Y * Overlap));
+		BackbufferSize = UE::MoviePipeline::ScaleResolutionByOverscan(Overlap * 2.f, TileSize);
+	}
+
+	void FCustomMaskRenderGeometry::ApplyToCamera(MovieGraph::DefaultRenderer::FCameraInfo& Camera, const FIntPoint GraphBackbuffer) const
+	{
+		Camera.ViewInfo.ClearOverscan();
+		Camera.ViewInfo.FOV = ApertureFOV;
+		Camera.TilingParams.TileSize = TileSize;
+		Camera.TilingParams.OverlapPad = FVector2f(TilePad);
+		// DeferredPass normalized the pixel jitter against its original backbuffer.
+		Camera.ProjectionMatrixJitterAmount.X *= double(GraphBackbuffer.X) / BackbufferSize.X;
+		Camera.ProjectionMatrixJitterAmount.Y *= double(GraphBackbuffer.Y) / BackbufferSize.Y;
+	}
+
+	void FCustomMaskRenderGeometry::ApplyToSample(MovieGraph::FMovieGraphSampleState& Sample) const
+	{
+		if (UsesAperture())
+		{
+			// DeferredPass calculates its local offset before the projection hook.
+			const FIntPoint TileIndex = (Sample.OverlappedOffset + Sample.OverlappedPad) / Sample.UnpaddedTileSize;
+			Sample.OverlappedOffset = TileIndex * TileSize - TilePad;
+			Sample.OverlappedPad = TilePad;
+			Sample.UnpaddedTileSize = TileSize;
+			Sample.BackbufferResolution = BackbufferSize;
+			Sample.AccumulatorResolution = FullSize;
+			Sample.OverscannedResolution = FullSize;
+			Sample.OverscanFraction = 0.f;
+			Sample.CropRectangle = FIntRect();
+		}
+		else if (Sample.OverscanFraction == 0.f && Sample.CropRectangle == FIntRect(FIntPoint::ZeroValue, Sample.OverscannedResolution))
+		{
+			// Following a camera with no overscan produces no crop for downstream consumers.
+			Sample.CropRectangle = FIntRect();
+		}
+		if (!bLoggedGeometry && !Sample.TraversalContext.Time.bDiscardOutput)
+		{
+			bLoggedGeometry = true;
+			UE_LOG(LogMovieGraphCustomMask, Display,
+				TEXT("[CustomMask] renderer=%s camera=%s mode=%s output=%s backbuffer=%s overscanFraction=%g crop=%s"),
+				*Sample.TraversalContext.RenderDataIdentifier.RendererName, *Sample.TraversalContext.RenderDataIdentifier.CameraName,
+				UsesAperture() ? TEXT("Aperture") : TEXT("CameraOverscan"), *Sample.AccumulatorResolution.ToString(),
+				*Sample.BackbufferResolution.ToString(), Sample.OverscanFraction, *Sample.CropRectangle.ToString());
+		}
+	}
+
+	/**
+	 * Recreates the sample indexing used by Legacy MRQ.
+	 *
+	 * UE 5.7's graph deferred pass currently multiplies the temporal sample
+	 * index by RenderedFrameNumber. That makes all temporal samples collapse
+	 * onto the same Halton position at periodic frame intervals.
+	 */
+	FCustomMaskJitter GetStableGraphJitter(
+		const int32 InRenderedFrameNumber,
+		const int32 InTemporalSampleIndex,
+		const int32 InTemporalSampleCount,
+		const int32 InSpatialSampleIndex,
+		const int32 InSpatialSampleCount)
+	{
+		const int32 TemporalSampleCount =
+			FMath::Max(1, InTemporalSampleCount);
+		const int32 SpatialSampleCount =
+			FMath::Max(1, InSpatialSampleCount);
+		const int32 SamplesPerOutputFrame =
+			TemporalSampleCount * SpatialSampleCount;
+		const int32 SampleIndex =
+			FMath::Clamp(
+				InTemporalSampleIndex,
+				0,
+				TemporalSampleCount - 1) *
+				SpatialSampleCount +
+			FMath::Clamp(
+				InSpatialSampleIndex,
+				0,
+				SpatialSampleCount - 1);
+
+		FCustomMaskJitter Result;
+		Result.FrameIndex = FMath::Abs(
+			InRenderedFrameNumber * SamplesPerOutputFrame +
+			SampleIndex);
+		Result.Offset = UE::MoviePipeline::GetSubPixelJitter(
+			Result.FrameIndex,
+			SamplesPerOutputFrame);
+		return Result;
+	}
+
+	void FCompiledCustomMaskTags::Compile(const FString& Input)
+	{
+		TArray<FString> Lines;
+		Input.ParseIntoArrayLines(Lines);
+		for (FString& Line : Lines)
+		{
+			Line.TrimStartAndEndInline();
+			if (Line.Contains(TEXT("*")))
+			{
+				Wildcards.AddUnique(MoveTemp(Line));
+			}
+			else if (!Line.IsEmpty())
+			{
+				Exact.Add(FName(*Line));
+			}
+		}
+	}
+
+	bool FCompiledCustomMaskTags::MatchesWildcard(const FStringView Tag, const FStringView Pattern)
+	{
+		// Only '*' is special. Retry from the latest star on mismatch,
+		// leaving punctuation such as '?' literal in existing tag names.
+		int32 TextIndex = 0;
+		int32 PatternIndex = 0;
+		int32 StarIndex = INDEX_NONE;
+		int32 StarEnd = 0;
+		while (TextIndex < Tag.Len())
+		{
+			if (PatternIndex < Pattern.Len() && Pattern[PatternIndex] == TCHAR('*'))
+			{
+				StarIndex = PatternIndex++;
+				StarEnd = TextIndex;
+			}
+			else if (PatternIndex < Pattern.Len() &&
+				FChar::ToUpper(Pattern[PatternIndex]) == FChar::ToUpper(Tag[TextIndex]))
+			{
+				++PatternIndex;
+				++TextIndex;
+			}
+			else if (StarIndex != INDEX_NONE)
+			{
+				PatternIndex = StarIndex + 1;
+				TextIndex = ++StarEnd;
+			}
+			else
+			{
+				return false;
+			}
+		}
+		while (PatternIndex < Pattern.Len() && Pattern[PatternIndex] == TCHAR('*'))
+		{
+			++PatternIndex;
+		}
+		return PatternIndex == Pattern.Len();
+	}
+
+	bool FCompiledCustomMaskTags::Matches(TConstArrayView<FName> Tags) const
+	{
+		if (IsEmpty())
+		{
+			return false;
+		}
+		for (const FName Tag : Tags)
+		{
+			if (Tag.IsNone())
+			{
+				continue;
+			}
+			if (Exact.Contains(Tag))
+			{
+				return true;
+			}
+			if (!Wildcards.IsEmpty())
+			{
+				const FString TagText = Tag.ToString();
+				for (const FString& Pattern : Wildcards)
+				{
+					if (MatchesWildcard(TagText, Pattern))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	static bool ParseStencilIds(const FString& Input, TArrayView<uint8> ChannelBits, const uint8 ChannelBit, FString& Error)
+	{
+		const FString Expression = Input.TrimStartAndEnd();
+		if (Expression.IsEmpty())
+		{
+			return true;
+		}
+
+		TArray<FString> Entries;
+		Expression.ParseIntoArray(Entries, TEXT(","), false);
+		for (const FString& Entry : Entries)
+		{
+			const FString Token = Entry.TrimStartAndEnd();
+			FString StartText;
+			FString EndText;
+			const bool bRange = Token.Split(TEXT("-"), &StartText, &EndText);
+			int32 Start = 0;
+			int32 End = 0;
+			if (bRange)
+			{
+				StartText.TrimStartAndEndInline();
+				EndText.TrimStartAndEndInline();
+				if (StartText.IsEmpty() || EndText.IsEmpty() || EndText.Contains(TEXT("-")) ||
+					!LexTryParseString(Start, *StartText) || !LexTryParseString(End, *EndText))
+				{
+					Error = FString::Printf(TEXT("'%s' is not a valid inclusive range."), *Token);
+					return false;
+				}
+			}
+			else
+			{
+				if (Token.IsEmpty() || !LexTryParseString(Start, *Token))
+				{
+					Error = FString::Printf(TEXT("'%s' is not a valid Stencil ID."), *Token);
+					return false;
+				}
+				End = Start;
+			}
+			if (Start < 0 || End >= NumStencilValues || Start > End)
+			{
+				Error = FString::Printf(TEXT("'%s' must be an ID or ascending range within 0-255."), *Token);
+				return false;
+			}
+			for (int32 StencilId = Start; StencilId <= End; ++StencilId)
+			{
+				ChannelBits[StencilId] |= ChannelBit;
+			}
+		}
+		return true;
+	}
+
+	static bool ParseStencilChannels(const FMovieGraphCustomMaskDefinition& Definition,
+		TArrayView<uint8> OutBits, FString& OutError)
+	{
+		if (Definition.bEnableStencilIds)
+		{
+			const auto& Ids = Definition.StencilIds;
+			const FString* Inputs[] = { &Ids.Red, &Ids.Green, &Ids.Blue };
+			for (int32 Index = 0; Index < UE_ARRAY_COUNT(Inputs); ++Index)
+			{
+				FString Error;
+				if (!ParseStencilIds(*Inputs[Index], OutBits, uint8(1 << Index), Error))
+				{
+					OutError = FString::Printf(TEXT("%c IDs: %s"), TEXT("RGB")[Index], *Error);
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	static void CompileMaskDefinition(const FMovieGraphCustomMaskDefinition& InDefinition,
+		FString Name, const uint8 (&StencilBits)[NumStencilValues], FCompiledCustomMask& OutMask)
+	{
+		OutMask.Name = MoveTemp(Name);
+		OutMask.bIncludeTranslucentObjects = InDefinition.bIncludeTranslucentObjects;
+		OutMask.bIncludeBehindTranslucency = InDefinition.bIncludeBehindTranslucency;
+		OutMask.bUseSelectivePass = InDefinition.bIncludeBehindTranslucency && InDefinition.bUseSelectivePass;
+		static_assert(TranslucentStencilFlag == NumStencilValues && NoPrimitiveStencilId == 2 * NumStencilValues);
+		FMemory::Memcpy(OutMask.StencilChannelBits, StencilBits, sizeof(StencilBits));
+		FMemory::Memcpy(OutMask.StencilChannelBits + TranslucentStencilFlag, StencilBits, sizeof(StencilBits));
+
+		const auto& Materials = InDefinition.Materials;
+		const auto& ActorTags = InDefinition.ActorTags;
+		const auto& ComponentTags = InDefinition.ComponentTags;
+		const TArray<TSoftObjectPtr<UMaterialInterface>>* InputMaterials[] = { &Materials.Red, &Materials.Green, &Materials.Blue };
+		const FString* InputActorTags[] = { &ActorTags.Red, &ActorTags.Green, &ActorTags.Blue };
+		const FString* InputComponentTags[] = { &ComponentTags.Red, &ComponentTags.Green, &ComponentTags.Blue };
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(OutMask.Channels); ++Index)
+		{
+			FCompiledCustomMaskChannel& Channel = OutMask.Channels[Index];
+			if (InDefinition.bEnableMaterials)
+			{
+				for (const TSoftObjectPtr<UMaterialInterface>& Material : *InputMaterials[Index])
+				{
+					if (!Material.IsNull())
+					{
+						const UMaterialInterface* LoadedMaterial = Material.Get();
+						Channel.Materials.Add(LoadedMaterial ? FSoftObjectPath(LoadedMaterial) : Material.ToSoftObjectPath());
+					}
+				}
+			}
+			if (InDefinition.bEnableActorTags)
+			{
+				Channel.ActorTags.Compile(*InputActorTags[Index]);
+			}
+			if (InDefinition.bEnableComponentTags)
+			{
+				Channel.ComponentTags.Compile(*InputComponentTags[Index]);
+			}
+			if (Channel.UsesAttributes())
+			{
+				OutMask.AttributeChannels |= uint8(1 << Index);
+			}
+		}
+	}
+
+	void FCustomMaskLists::Evaluate(TArray<FText>& OutErrors, TArray<FCompiledCustomMask>* OutMasks) const
+	{
+		// Validate the evaluated lists through one path so presets, preflight,
+		// and pass setup agree on the expected output identifiers.
+		TSet<FString> Names;
+		const auto CompileList = [&](TConstArrayView<FMovieGraphCustomMaskDefinition> Definitions, const TCHAR* ListName)
+		{
+			for (int32 Index = 0; Index < Definitions.Num(); ++Index)
+			{
+				FString Name = Definitions[Index].MaskName.TrimStartAndEnd();
+				if (Name.IsEmpty())
+				{
+					// An unnamed row is a placeholder. Its selectors have no
+					// output pass and should not cause a validation error.
+					continue;
+				}
+				uint8 StencilBits[NumStencilValues] = {};
+				FString Error;
+				if (!ParseStencilChannels(Definitions[Index], StencilBits, Error))
+				{
+					OutErrors.Add(FText::FromString(FString::Printf(TEXT("CustomMask %s item %d ('%s'): %s"),
+						ListName, Index + 1, *Definitions[Index].MaskName, *Error)));
+					continue;
+				}
+				bool bDuplicate = false;
+				Names.Add(Name.ToLower(), &bDuplicate);
+				if (bDuplicate)
+				{
+					OutErrors.Add(FText::FromString(FString::Printf(TEXT("CustomMask %s item %d has duplicate Mask Name '%s'."),
+						ListName, Index + 1, *Name)));
+					continue;
+				}
+				// Graph validation needs only the name and stencil expression.
+				// Compile material/tag selectors once, when this layer is set up.
+				if (OutMasks)
+				{
+					CompileMaskDefinition(Definitions[Index], MoveTemp(Name), StencilBits, OutMasks->AddDefaulted_GetRef());
+				}
+			}
+		};
+		CompileList(Masks, TEXT("Masks"));
+		CompileList(AdditionalMasks, TEXT("Additional Masks"));
+	}
+
+	bool FCustomMaskLists::HasNamedMasks() const
+	{
+		const auto HasName = [](const FMovieGraphCustomMaskDefinition& Definition)
+		{
+			return !Definition.MaskName.TrimStartAndEnd().IsEmpty();
+		};
+		return Masks.ContainsByPredicate(HasName) || AdditionalMasks.ContainsByPredicate(HasName);
+	}
+
+	void SubmitCustomMask(
+		UE::MovieGraph::IMovieGraphOutputMerger& OutputMerger,
+		const UE::MovieGraph::FMovieGraphSampleState& Sample,
+		const FString& MaskName, FIntPoint Size, TArray64<FColor>&& Pixels)
+	{
+		auto Payload = Sample.Copy();
+		Payload->TraversalContext.RenderDataIdentifier.SubResourceName = MaskName;
+		Payload->LayerNameOverride = MaskName;
+		Payload->CompositingSortOrder += 100;
+		Payload->bAllowOCIO = false;
+		Payload->bAllowsCompositing = false;
+		Payload->bIsBeautyPass = false;
+		// Keep the sample's actual overscan and aperture with the full accumulated image.
+		check(Size == Payload->OverscannedResolution && Pixels.Num() == int64(Size.X) * Size.Y);
+		OutputMerger.OnCompleteRenderPassDataAvailable_AnyThread(
+			MakeUnique<TImagePixelData<FColor>>(Size, MoveTemp(Pixels), Payload));
+	}
+
+	template<typename RendererBindings>
+	void TCustomMaskHitProxyCache<RendererBindings>::BeginTemporal(const FMovieGraphTimeStepData& Time, UMovieGraphRenderLayerSubsystem* Layers)
+	{
+		Registry.BeginTemporal(Layers);
+		bBuilt = false;
+		// Compact only following a mapping change at a frame boundary. Earlier
+		// temporals and their in-flight workers retain their selection ordinals.
+		bCompactOnChange = SelectionFrame != Time.OutputFrameNumber && SelectionIds.Num() > 8192;
+		SelectionFrame = Time.OutputFrameNumber;
+	}
+
+	template<typename RendererBindings>
+	void TCustomMaskHitProxyCache<RendererBindings>::Refresh(const FMovieGraphTimeStepData& Time,
+		TConstArrayView<FCompiledCustomMask> Masks, bool bUseAttributes, FCustomMaskCacheStats& Stats)
+	{
+		if (!Registry.HasChanged(Time, Stats.SignatureChecks, Stats.CheckMs))
+		{
+			bBuilt = true;
+			return;
+		}
+		if (bCompactOnChange)
+		{
+			SelectionIds.Reset();
+			Membership.Reset();
+			NextOrdinal[0] = NextOrdinal[1] = NoPrimitiveStencilId;
+		}
+		UpdateFromHitProxies(Masks, bUseAttributes, bCompactOnChange, Stats.CheckMs, Stats.PublishMs, Stats.LookupUpdates, Stats.TargetUpdates);
+	}
+
+	template<typename RendererBindings>
+	uint16 TCustomMaskHitProxyCache<RendererBindings>::ResolveSelection(const uint16 BaseId,
+		const FCustomMaskHitProxyAttributes& Attributes, TConstArrayView<FCompiledCustomMask> Masks,
+		TSharedPtr<FCustomMaskMembership>& UpdatedMembership, const uint8 LensStage, const FPrimitiveComponentId Primitive)
+	{
+		const uint8 StencilId = static_cast<uint8>(BaseId);
+		FCustomMaskSelectionKey Key;
+		Key.Stencil = BaseId;
+		bool bNeedsNewId = false;
+		if constexpr (bForGPU)
+		{
+			Key.LensStage = LensStage;
+			if (LensStage == 1) { Key.LensPrimitive = Primitive; }
+			bNeedsNewId = LensStage != 0;
+		}
+		for (int32 MaskIndex = 0; MaskIndex < Masks.Num(); ++MaskIndex)
+		{
+			const FCompiledCustomMask& Mask = Masks[MaskIndex];
+			const uint8 Bits = Mask.GetChannelBits(StencilId, Attributes);
+			Key.ChannelBits.Add(Bits);
+			bNeedsNewId |= Bits != Mask.StencilChannelBits[StencilId];
+		}
+		if (!bNeedsNewId)
+		{
+			return BaseId;
+		}
+		if (const uint16* Found = SelectionIds.Find(Key))
+		{
+			return *Found;
+		}
+
+		// The foreground can filter translucent materials from opaque-only
+		// masks without changing the compact ID representation.
+		const bool bTranslucent = (BaseId & TranslucentStencilFlag) != 0;
+		uint16& Ordinal = NextOrdinal[bTranslucent];
+		const uint32 Id = (uint32(Ordinal & 0xff00) << 1) | (Ordinal & 0xff) | (BaseId & TranslucentStencilFlag);
+		if (Id >= CompactIdMask)
+		{
+			bSelectionOverflow = true;
+			return NoPrimitiveStencilId;
+		}
+		++Ordinal;
+		if (!UpdatedMembership)
+		{
+			UpdatedMembership = Membership
+				? MakeShared<FCustomMaskMembership>(*Membership) : MakeShared<FCustomMaskMembership>();
+			if (!Membership)
+			{
+				UpdatedMembership->ChannelBits.SetNum(Masks.Num());
+				for (int32 MaskIndex = 0; MaskIndex < Masks.Num(); ++MaskIndex)
+				{
+					TArray<uint8>& ChannelBits = UpdatedMembership->ChannelBits[MaskIndex];
+					ChannelBits.Append(Masks[MaskIndex].StencilChannelBits, NoPrimitiveStencilId + 1);
+				}
+			}
+		}
+		for (int32 MaskIndex = 0; MaskIndex < Masks.Num(); ++MaskIndex)
+		{
+			TArray<uint8>& ChannelBits = UpdatedMembership->ChannelBits[MaskIndex];
+			if (Id >= uint32(ChannelBits.Num()))
+			{
+				ChannelBits.SetNumZeroed(Id + 1, EAllowShrinking::No);
+			}
+			ChannelBits[Id] = Key.ChannelBits[MaskIndex];
+		}
+		SelectionIds.Add(MoveTemp(Key), static_cast<uint16>(Id));
+		return static_cast<uint16>(Id);
+	}
+
+	template<typename RendererBindings>
+	void TCustomMaskHitProxyCache<RendererBindings>::UpdateFromHitProxies(TConstArrayView<FCompiledCustomMask> AllMasks, bool bUseAttributes, bool bForce,
+		double& CheckMs, double& PublishMs, int32& LookupUpdates, int32& TargetUpdates)
+	{
+		check(IsInGameThread());
+		const double Start = FPlatformTime::Seconds();
+		const TConstArrayView<FCompiledCustomMask> Masks = bUseAttributes ? AllMasks : TConstArrayView<FCompiledCustomMask>();
+		if (Epoch == 0)
+		{
+			bHasSelectiveMasks = AllMasks.ContainsByPredicate([](const FCompiledCustomMask& Mask) { return Mask.bUseSelectivePass; });
+			for (const auto& Mask : Masks)
+			{
+				for (const auto& Channel : Mask.Channels)
+				{
+					bMaterials |= !Channel.Materials.IsEmpty();
+					bActorTags |= !Channel.ActorTags.IsEmpty();
+					bComponentTags |= !Channel.ComponentTags.IsEmpty();
+				}
+			}
+		}
+		++Epoch;
+		bool bTargetsDirty = !Cache || bForce;
+		TSharedPtr<FCustomMaskMembership> NewMembership;
+		bSelectionOverflow = false;
+		const auto& Proxies = GetAllHitProxies();
+		ChangedSources.Reset();
+		int32 Cursor = 0, Visited = 0, MappedCount = 0;
+		bool bSlotsChanged = false;
+		// Scan allocated indices only. UE 5.7 exposes no registry revision or
+		// notification covering in-place stencil, blend and public tag mutations.
+		// Num() alone misses slot reuse. Ignore proxies that cannot affect a mask.
+		for (auto It = Proxies.CreateConstIterator(); It; ++It)
+		{
+			const auto* ActorProxy = HitProxyCast<HActor>(*It);
+			const UPrimitiveComponent* Component = ActorProxy ? ActorProxy->PrimComponent.Get() : nullptr;
+			if (!IsValid(Component))
+			{
+				const auto* Instance = HitProxyCast<HInstancedStaticMeshInstance>(*It);
+				Component = Instance ? Instance->Component : nullptr;
+				if (!IsValid(Component)) { continue; }
+			}
+			const AActor* Actor = bActorTags ? (ActorProxy && IsValid(ActorProxy->Actor) ? ActorProxy->Actor.Get() : Component->GetOwner()) : nullptr;
+			const int32 Slot = ActorProxy ? FMath::Max<int32>(INDEX_NONE, ActorProxy->MaterialIndex) : INDEX_NONE;
+			const int32 Index = It.GetIndex();
+			while (Cursor < Slots.Num() && Slots[Cursor].Index < Index) { ++Cursor; }
+			int32 SourceIndex = Cursor < Slots.Num() && Slots[Cursor].Index == Index ? Slots[Cursor].Source : INDEX_NONE;
+			const FSource* Old = SourceIndex >= 0 ? &Sources[SourceIndex] : nullptr;
+			if (!Old || Old->Binding.Component.Get() != Component || Old->Binding.Slot != Slot ||
+				Old->Binding.Actor != Actor)
+			{
+				FBinding Binding{Component, Actor, Slot};
+				if (const int32* Existing = SourceIndices.Find(Binding)) { SourceIndex = *Existing; }
+				else
+				{
+					SourceIndex = Sources.Add(FSource{Binding});
+					SourceIndices.Add(Binding, SourceIndex);
+				}
+			}
+			const FSlot Current{Index, SourceIndex};
+			if (!bSlotsChanged && (!Slots.IsValidIndex(MappedCount) || Slots[MappedCount] != Current))
+			{
+				// In the common case no slot array is allocated, copied or hashed.
+				// After the first mismatch, materialize just one replacement list.
+				bSlotsChanged = true;
+				ScratchSlots.Reset(Proxies.Num());
+				ScratchSlots.Append(Slots.GetData(), MappedCount);
+			}
+			if (bSlotsChanged) { ScratchSlots.Add(Current); }
+			++MappedCount;
+			auto& Source = Sources[SourceIndex];
+			if (Source.Seen == Epoch) { continue; }
+			Source.Seen = Epoch;
+			++Visited;
+			const auto Primitive = Component->GetPrimitiveSceneId();
+			const auto* Material = Component->GetMaterial(FMath::Max(0, Slot));
+			const uint16 Base = uint16(FMath::Clamp(Component->CustomDepthStencilValue, 0, 255)) |
+				(Material && IsTranslucentBlendMode(*Material) ? TranslucentStencilFlag : 0);
+			uint8 LensStage = 0;
+			if constexpr (bForGPU)
+			{
+				if (Renderer.bLensMaterials && (Base & TranslucentStencilFlag))
+				{
+					const FMaterialRelevance Relevance = Material->GetRelevance_Concurrent(GMaxRHIShaderPlatform);
+					LensStage = Relevance.bPostMotionBlurTranslucency ? 2 : Relevance.bSeparateTranslucency ? 1 : 0;
+				}
+			}
+			// Path selectors follow renames as well as material replacement. A
+			// stencil-only job never constructs paths or inspects either tag array.
+			const FSoftObjectPath Path = bMaterials && Material && (Slot >= 0 || Component->GetNumMaterials() == 1)
+				? FSoftObjectPath(Material) : FSoftObjectPath();
+			if (!bForce && Source.BaseId == Base && (!bForGPU || Source.LensStage == LensStage) && Source.Primitive == Primitive && Source.Material == Path &&
+				(!bActorTags || (Actor ? Source.ActorTags == Actor->Tags : Source.ActorTags.IsEmpty())) &&
+				(!bComponentTags || Source.ComponentTags == Component->ComponentTags))
+			{
+				continue;
+			}
+			bTargetsDirty = true;
+			Source.BaseId = Base;
+			if constexpr (bForGPU) { Source.LensStage = LensStage; }
+			Source.Primitive = Primitive;
+			Source.Material = Path;
+			if (bActorTags && Actor) { Source.ActorTags = Actor->Tags; }
+			else { Source.ActorTags.Reset(); }
+			if (bComponentTags) { Source.ComponentTags = Component->ComponentTags; }
+			ChangedSources.Add(SourceIndex);
+		}
+		if (Visited != Sources.Num())
+		{
+			for (auto It = Sources.CreateIterator(); It; ++It)
+			{
+				if (It->Seen != Epoch)
+				{
+					SourceIndices.Remove(It->Binding);
+					It.RemoveCurrent();
+				}
+			}
+			bTargetsDirty = true;
+		}
+		const bool bPublish = bTargetsDirty || bSlotsChanged || MappedCount != Slots.Num();
+		const double Checked = FPlatformTime::Seconds();
+		CheckMs += (Checked - Start) * 1000.;
+		bBuilt = true;
+		if (!bPublish) { return; }
+		if (bSlotsChanged) { Swap(Slots, ScratchSlots); }
+		else { Slots.SetNum(MappedCount, EAllowShrinking::No); }
+		for (int32 Index : ChangedSources)
+		{
+			auto& Source = Sources[Index];
+			Source.Selection = Masks.IsEmpty() ? Source.BaseId : ResolveSelection(Source.BaseId,
+				{Source.Material, Source.ActorTags, Source.ComponentTags}, Masks, NewMembership, Source.LensStage, Source.Primitive);
+		}
+		if (NewMembership) { Membership = MoveTemp(NewMembership); }
+		if (bTargetsDirty && bHasSelectiveMasks)
+		{
+			++TargetUpdates;
+			++TargetRevision;
+			SelectivePrimitives.Reset();
+			OpaquePrimitives.Reset();
+			if constexpr (!bForGPU) { Renderer.ComponentsById.Reset(); }
+			AttributeTargets.SetNum(Masks.Num());
+			for (auto& Targets : AttributeTargets) { Targets.Reset(); }
+			for (const auto& Source : Sources)
+			{
+				SelectivePrimitives.FindOrAdd(uint8(Source.BaseId)).Add(Source.Primitive);
+				if constexpr (!bForGPU) { Renderer.ComponentsById.Add(Source.Primitive, Source.Binding.Component); }
+				if (!(Source.BaseId & TranslucentStencilFlag)) { OpaquePrimitives.Add(Source.Primitive); }
+				for (int32 M = 0; M < Masks.Num(); ++M)
+				{
+					if (!Masks[M].bUseSelectivePass) { continue; }
+					const uint8* Table = Membership ? Membership->ChannelBits[M].GetData() : Masks[M].StencilChannelBits;
+					if (Table[Source.Selection]) { AttributeTargets[M].Add(Source.Primitive); }
+				}
+			}
+		}
+		// Keep the sorted binding history private. A worker only needs the
+		// color-to-selection table and the append-only channel dictionary.
+		auto Lookup = MakeShared<FCustomMaskHitProxyLookup>();
+		Lookup->Membership = Membership;
+		// Registry iteration gives sorted indices. Build the dense lookup in
+		// place when possible; there is no intermediate hash table to discard.
+		const int32 Span = Slots.IsEmpty() ? 0 : Slots.Last().Index - Slots[0].Index + 1;
+		if (Span && Slots.Last().Index <= 0xffffff && Span <= FCustomMaskHitProxyLookup::MaxDenseEntries &&
+			Span <= FMath::Max<int64>(1024, int64(Slots.Num()) * 16))
+		{
+			Lookup->MinKey = Slots[0].Index;
+			Lookup->DenseIds.Init(NoPrimitiveStencilId, Span);
+			for (const auto Entry : Slots) { Lookup->DenseIds[Entry.Index - Lookup->MinKey] = Sources[Entry.Source].Selection; }
+		}
+		else
+		{
+			Lookup->MappedIds.Reserve(Slots.Num());
+			for (const auto Entry : Slots) { Lookup->MappedIds.Add(Entry.Index & 0xffffff, Sources[Entry.Source].Selection); }
+		}
+		Cache = MoveTemp(Lookup);
+		++LookupUpdates;
+		PublishMs += (FPlatformTime::Seconds() - Checked) * 1000.;
+	}
+
+	template struct TCustomMaskHitProxyCache<FCustomMaskCPUBindings>;
+	template struct TCustomMaskHitProxyCache<FCustomMaskGPUBindings>;
+
+	void RemoveLegacyCachePin(UMovieGraphNode& Node)
+	{
+		// Older graphs can persist a promoted pin and its edge independently of
+		// the removed UPROPERTY. Leave every other pin and graph variable alone.
+		static const FName FormerPin(TEXT("CacheUpdateMode"));
+		if (Node.GetExposedProperties().ContainsByPredicate([](const FMovieGraphPropertyInfo& Info) { return Info.Name == FormerPin; }))
+		{
+			if (UMovieGraphPin* Pin = Node.GetInputPin(FormerPin)) { Pin->BreakAllEdges(); }
+			Node.UnpromotePropertyFromPin(FormerPin);
+		}
+	}
+}
+
 // The RGB mask and stencil ID nodes use different accumulator layouts.
 // Keep this node's implementation types in their own namespace so the linker
 // cannot select a same-named method or pool specialization from another node.
 namespace UE::MoviePipelineExtensions::Private::CustomMask
 {
-	constexpr int32 NumStencilValues = 256;
-	constexpr uint16 TranslucentStencilFlag = 0x100;
-	constexpr uint16 NoPrimitiveStencilId = 0x200;
-	// The high bit of the compact header records extra coverage IDs. Keep
-	// the all-ones header available as its uninitialized sentinel.
-	constexpr uint16 CompactIdMask = 0x7fff;
+	static bool MayDistortHitProxies(const FSceneViewFamily& Family, const FSceneView& View, const AActor* ViewActor)
+	{
+		static const IConsoleVariable* PaniniD = IConsoleManager::Get().FindConsoleVariable(TEXT("r.LensDistortion.Panini.D"));
+		if (Family.EngineShowFlags.LensDistortion && View.ViewMatrices.IsPerspectiveProjection() && PaniniD && PaniniD->GetFloat() > 0.01f)
+		{
+			return true;
+		}
+
+		// CameraCalibration keys its HitProxy displacement by the view camera's actor ID.
+		static const FName LensModule(TEXT("LensComponent"));
+		if (!ViewActor || !ViewActor->IsA<ACameraActor>() || !FModuleManager::Get().IsModuleLoaded(LensModule))
+		{
+			return false;
+		}
+		static const TSoftClassPtr<UActorComponent> LensComponentClass(FSoftObjectPath(TEXT("/Script/LensComponent.LensComponent")));
+		const UClass* LensClass = LensComponentClass.Get();
+		if (LensClass)
+		{
+			for (const UActorComponent* Component : ViewActor->GetComponents())
+			{
+				if (Component && Component->IsA(LensClass))
+				{
+					// Read the optional component's applied state on the game thread. The
+					// post-process material path attaches a MID and never warps HitProxies.
+					static const FName SetupName(TEXT("bIsDistortionSetup"));
+					static const FName MaterialName(TEXT("LastDistortionMID"));
+					const FBoolProperty* Setup = FindFProperty<FBoolProperty>(LensClass, SetupName);
+					const FObjectPropertyBase* Material = FindFProperty<FObjectPropertyBase>(LensClass, MaterialName);
+					if ((!Setup || Setup->GetPropertyValue_InContainer(Component)) &&
+						(!Material || !Material->GetObjectPropertyValue_InContainer(Component)))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
 
 	// Keep the selective-copy and held-target limits independent of the readback ring.
 	constexpr int32 MaxHeldTargets = 6;
@@ -115,220 +921,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		check(PassName.StartsWith(SelectivePassPrefix, ESearchCase::CaseSensitive));
 		return FCString::Atoi(*PassName + UE_ARRAY_COUNT(SelectivePassPrefix) - 1) + 2;
 	}
-
-	struct FCustomMaskJitter
-	{
-		int32 FrameIndex = 0;
-		FVector2f Offset = FVector2f::ZeroVector;
-	};
-
-	/**
-	 * Recreates the sample indexing used by Legacy MRQ.
-	 *
-	 * UE 5.7's graph deferred pass currently multiplies the temporal sample
-	 * index by RenderedFrameNumber. That makes all temporal samples collapse
-	 * onto the same Halton position at periodic frame intervals.
-	 */
-	static FCustomMaskJitter GetStableGraphJitter(
-		const int32 InRenderedFrameNumber,
-		const int32 InTemporalSampleIndex,
-		const int32 InTemporalSampleCount,
-		const int32 InSpatialSampleIndex,
-		const int32 InSpatialSampleCount)
-	{
-		const int32 TemporalSampleCount =
-			FMath::Max(1, InTemporalSampleCount);
-		const int32 SpatialSampleCount =
-			FMath::Max(1, InSpatialSampleCount);
-		const int32 SamplesPerOutputFrame =
-			TemporalSampleCount * SpatialSampleCount;
-		const int32 SampleIndex =
-			FMath::Clamp(
-				InTemporalSampleIndex,
-				0,
-				TemporalSampleCount - 1) *
-				SpatialSampleCount +
-			FMath::Clamp(
-				InSpatialSampleIndex,
-				0,
-				SpatialSampleCount - 1);
-
-		FCustomMaskJitter Result;
-		Result.FrameIndex = FMath::Abs(
-			InRenderedFrameNumber * SamplesPerOutputFrame +
-			SampleIndex);
-		Result.Offset = UE::MoviePipeline::GetSubPixelJitter(
-			Result.FrameIndex,
-			SamplesPerOutputFrame);
-		return Result;
-	}
-
-	// This is the extension point for new HitProxy selectors. Match attributes
-	// during cache refresh and keep UObject access out of the pixel workers.
-	struct FCustomMaskHitProxyAttributes
-	{
-		FSoftObjectPath Material;
-		TConstArrayView<FName> ActorTags;
-		TConstArrayView<FName> ComponentTags;
-	};
-
-	struct FCompiledCustomMaskTags
-	{
-		TSet<FName> Exact;
-		TArray<FString> Wildcards;
-
-		void Compile(const FString& Input)
-		{
-			TArray<FString> Lines;
-			Input.ParseIntoArrayLines(Lines);
-			for (FString& Line : Lines)
-			{
-				Line.TrimStartAndEndInline();
-				if (Line.Contains(TEXT("*")))
-				{
-					Wildcards.AddUnique(MoveTemp(Line));
-				}
-				else if (!Line.IsEmpty())
-				{
-					Exact.Add(FName(*Line));
-				}
-			}
-		}
-
-		bool IsEmpty() const { return Exact.IsEmpty() && Wildcards.IsEmpty(); }
-
-		static bool MatchesWildcard(const FStringView Tag, const FStringView Pattern)
-		{
-			// Only '*' is special. Retry from the latest star on mismatch,
-			// leaving punctuation such as '?' literal in existing tag names.
-			int32 TextIndex = 0;
-			int32 PatternIndex = 0;
-			int32 StarIndex = INDEX_NONE;
-			int32 StarEnd = 0;
-			while (TextIndex < Tag.Len())
-			{
-				if (PatternIndex < Pattern.Len() && Pattern[PatternIndex] == TCHAR('*'))
-				{
-					StarIndex = PatternIndex++;
-					StarEnd = TextIndex;
-				}
-				else if (PatternIndex < Pattern.Len() &&
-					FChar::ToUpper(Pattern[PatternIndex]) == FChar::ToUpper(Tag[TextIndex]))
-				{
-					++PatternIndex;
-					++TextIndex;
-				}
-				else if (StarIndex != INDEX_NONE)
-				{
-					PatternIndex = StarIndex + 1;
-					TextIndex = ++StarEnd;
-				}
-				else
-				{
-					return false;
-				}
-			}
-			while (PatternIndex < Pattern.Len() && Pattern[PatternIndex] == TCHAR('*'))
-			{
-				++PatternIndex;
-			}
-			return PatternIndex == Pattern.Len();
-		}
-
-		bool Matches(TConstArrayView<FName> Tags) const
-		{
-			if (IsEmpty())
-			{
-				return false;
-			}
-			for (const FName Tag : Tags)
-			{
-				if (Tag.IsNone())
-				{
-					continue;
-				}
-				if (Exact.Contains(Tag))
-				{
-					return true;
-				}
-				if (!Wildcards.IsEmpty())
-				{
-					const FString TagText = Tag.ToString();
-					for (const FString& Pattern : Wildcards)
-					{
-						if (MatchesWildcard(TagText, Pattern))
-						{
-							return true;
-						}
-					}
-				}
-			}
-			return false;
-		}
-	};
-
-	struct FCompiledCustomMaskChannel
-	{
-		TSet<FSoftObjectPath> Materials;
-		FCompiledCustomMaskTags ActorTags;
-		FCompiledCustomMaskTags ComponentTags;
-
-		bool UsesAttributes() const
-		{
-			return !Materials.IsEmpty() || !ActorTags.IsEmpty() || !ComponentTags.IsEmpty();
-		}
-
-		bool MatchesAttributes(const FCustomMaskHitProxyAttributes& Attributes) const
-		{
-			return Materials.Contains(Attributes.Material) ||
-				ActorTags.Matches(Attributes.ActorTags) ||
-				ComponentTags.Matches(Attributes.ComponentTags);
-		}
-	};
-
-	struct FCompiledCustomMask
-	{
-		FString Name;
-		bool bIncludeTranslucentObjects = true;
-		bool bIncludeBehindTranslucency = false;
-		bool bUseSelectivePass = false;
-		// Index by the accumulator's compact ID. Both blend modes share the
-		// same RGB selection, and the no-primitive sentinel stays unselected.
-		uint8 StencilChannelBits[NoPrimitiveStencilId + 1] = {};
-		FCompiledCustomMaskChannel Channels[3];
-		uint8 AttributeChannels = 0;
-
-		uint8 GetChannelBits(const uint8 StencilId, const FCustomMaskHitProxyAttributes& Attributes) const
-		{
-			uint8 Bits = StencilChannelBits[StencilId];
-			const uint8 Remaining = AttributeChannels & ~Bits;
-			if (Remaining == 0)
-			{
-				return Bits;
-			}
-			for (int32 Index = 0; Index < UE_ARRAY_COUNT(Channels); ++Index)
-			{
-				const uint8 ChannelBit = uint8(1 << Index);
-				if ((Remaining & ChannelBit) && Channels[Index].MatchesAttributes(Attributes))
-				{
-					Bits |= ChannelBit;
-				}
-			}
-			return Bits;
-		}
-
-		bool HasSameStencilChannels(const FCompiledCustomMask& Other) const
-		{
-			return FMemory::Memcmp(StencilChannelBits, Other.StencilChannelBits, NumStencilValues) == 0;
-		}
-	};
-
-	struct FCustomMaskMembership
-	{
-		// One immutable, dense table per logical output makes RGB extraction
-		// as cheap as the existing stencil-only path.
-		TArray<TArray<uint8>> ChannelBits;
-	};
 
 	// Record only the bitmaps the compositor actually reads from each pass.
 	// Keep the original output indices so sparse foreground and background
@@ -497,186 +1089,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		}
 	};
 
-	static bool ParseStencilIds(const FString& Input, TArrayView<uint8> ChannelBits, const uint8 ChannelBit, FString& Error)
-	{
-		const FString Expression = Input.TrimStartAndEnd();
-		if (Expression.IsEmpty())
-		{
-			return true;
-		}
-
-		TArray<FString> Entries;
-		Expression.ParseIntoArray(Entries, TEXT(","), false);
-		for (const FString& Entry : Entries)
-		{
-			const FString Token = Entry.TrimStartAndEnd();
-			FString StartText;
-			FString EndText;
-			const bool bRange = Token.Split(TEXT("-"), &StartText, &EndText);
-			int32 Start = 0;
-			int32 End = 0;
-			if (bRange)
-			{
-				StartText.TrimStartAndEndInline();
-				EndText.TrimStartAndEndInline();
-				if (StartText.IsEmpty() || EndText.IsEmpty() || EndText.Contains(TEXT("-")) ||
-					!LexTryParseString(Start, *StartText) || !LexTryParseString(End, *EndText))
-				{
-					Error = FString::Printf(TEXT("'%s' is not a valid inclusive range."), *Token);
-					return false;
-				}
-			}
-			else
-			{
-				if (Token.IsEmpty() || !LexTryParseString(Start, *Token))
-				{
-					Error = FString::Printf(TEXT("'%s' is not a valid Stencil ID."), *Token);
-					return false;
-				}
-				End = Start;
-			}
-			if (Start < 0 || End >= NumStencilValues || Start > End)
-			{
-				Error = FString::Printf(TEXT("'%s' must be an ID or ascending range within 0-255."), *Token);
-				return false;
-			}
-			for (int32 StencilId = Start; StencilId <= End; ++StencilId)
-			{
-				ChannelBits[StencilId] |= ChannelBit;
-			}
-		}
-		return true;
-	}
-
-	static bool ParseStencilChannels(const FMovieGraphCustomMaskDefinition& Definition,
-		TArrayView<uint8> OutBits, FString& OutError)
-	{
-		if (Definition.bEnableStencilIds)
-		{
-			const auto& Ids = Definition.StencilIds;
-			const FString* Inputs[] = { &Ids.Red, &Ids.Green, &Ids.Blue };
-			for (int32 Index = 0; Index < UE_ARRAY_COUNT(Inputs); ++Index)
-			{
-				FString Error;
-				if (!ParseStencilIds(*Inputs[Index], OutBits, uint8(1 << Index), Error))
-				{
-					OutError = FString::Printf(TEXT("%c IDs: %s"), TEXT("RGB")[Index], *Error);
-					return false;
-				}
-			}
-		}
-		return true;
-	}
-
-	static void CompileMaskDefinition(const FMovieGraphCustomMaskDefinition& InDefinition,
-		FString Name, const uint8 (&StencilBits)[NumStencilValues], FCompiledCustomMask& OutMask)
-	{
-		OutMask.Name = MoveTemp(Name);
-		OutMask.bIncludeTranslucentObjects = InDefinition.bIncludeTranslucentObjects;
-		OutMask.bIncludeBehindTranslucency = InDefinition.bIncludeBehindTranslucency;
-		OutMask.bUseSelectivePass = InDefinition.bIncludeBehindTranslucency && InDefinition.bUseSelectivePass;
-		static_assert(TranslucentStencilFlag == NumStencilValues && NoPrimitiveStencilId == 2 * NumStencilValues);
-		FMemory::Memcpy(OutMask.StencilChannelBits, StencilBits, sizeof(StencilBits));
-		FMemory::Memcpy(OutMask.StencilChannelBits + TranslucentStencilFlag, StencilBits, sizeof(StencilBits));
-
-		const auto& Materials = InDefinition.Materials;
-		const auto& ActorTags = InDefinition.ActorTags;
-		const auto& ComponentTags = InDefinition.ComponentTags;
-		const TArray<TSoftObjectPtr<UMaterialInterface>>* InputMaterials[] = { &Materials.Red, &Materials.Green, &Materials.Blue };
-		const FString* InputActorTags[] = { &ActorTags.Red, &ActorTags.Green, &ActorTags.Blue };
-		const FString* InputComponentTags[] = { &ComponentTags.Red, &ComponentTags.Green, &ComponentTags.Blue };
-		for (int32 Index = 0; Index < UE_ARRAY_COUNT(OutMask.Channels); ++Index)
-		{
-			FCompiledCustomMaskChannel& Channel = OutMask.Channels[Index];
-			if (InDefinition.bEnableMaterials)
-			{
-				for (const TSoftObjectPtr<UMaterialInterface>& Material : *InputMaterials[Index])
-				{
-					if (!Material.IsNull())
-					{
-						const UMaterialInterface* LoadedMaterial = Material.Get();
-						Channel.Materials.Add(LoadedMaterial ? FSoftObjectPath(LoadedMaterial) : Material.ToSoftObjectPath());
-					}
-				}
-			}
-			if (InDefinition.bEnableActorTags)
-			{
-				Channel.ActorTags.Compile(*InputActorTags[Index]);
-			}
-			if (InDefinition.bEnableComponentTags)
-			{
-				Channel.ComponentTags.Compile(*InputComponentTags[Index]);
-			}
-			if (Channel.UsesAttributes())
-			{
-				OutMask.AttributeChannels |= uint8(1 << Index);
-			}
-		}
-	}
-
-	static void EvaluateMaskLists(const UMovieGraphCustomMaskNode& Node, TArray<FText>& OutErrors,
-		TArray<FCompiledCustomMask>* OutMasks = nullptr)
-	{
-		// Validate the evaluated lists through one path so presets, preflight,
-		// and pass setup agree on the expected output identifiers.
-		TSet<FString> Names;
-		const auto CompileList = [&](const TArray<FMovieGraphCustomMaskDefinition>& Definitions, const TCHAR* ListName)
-		{
-			for (int32 Index = 0; Index < Definitions.Num(); ++Index)
-			{
-				FString Name = Definitions[Index].MaskName.TrimStartAndEnd();
-				if (Name.IsEmpty())
-				{
-					// An unnamed row is a placeholder. Its selectors have no
-					// output pass and should not cause a validation error.
-					continue;
-				}
-				uint8 StencilBits[NumStencilValues] = {};
-				FString Error;
-				if (!ParseStencilChannels(Definitions[Index], StencilBits, Error))
-				{
-					OutErrors.Add(FText::FromString(FString::Printf(TEXT("CustomMask %s item %d ('%s'): %s"),
-						ListName, Index + 1, *Definitions[Index].MaskName, *Error)));
-					continue;
-				}
-				bool bDuplicate = false;
-				Names.Add(Name.ToLower(), &bDuplicate);
-				if (bDuplicate)
-				{
-					OutErrors.Add(FText::FromString(FString::Printf(TEXT("CustomMask %s item %d has duplicate Mask Name '%s'."),
-						ListName, Index + 1, *Name)));
-					continue;
-				}
-				// Graph validation needs only the name and stencil expression.
-				// Compile material/tag selectors once, when this layer is set up.
-				if (OutMasks)
-				{
-					CompileMaskDefinition(Definitions[Index], MoveTemp(Name), StencilBits, OutMasks->AddDefaulted_GetRef());
-				}
-			}
-		};
-		if (Node.bOverride_Masks)
-		{
-			CompileList(Node.Masks, TEXT("Masks"));
-		}
-		if (Node.bOverride_AdditionalMasks)
-		{
-			CompileList(Node.AdditionalMasks.Masks, TEXT("Additional Masks"));
-		}
-	}
-
-	static bool HasNamedMasks(const UMovieGraphCustomMaskNode& Node)
-	{
-		const auto HasName = [](const FMovieGraphCustomMaskDefinition& Definition)
-		{
-			return !Definition.MaskName.TrimStartAndEnd().IsEmpty();
-		};
-		return (Node.bOverride_Masks && Node.Masks.ContainsByPredicate(HasName)) ||
-			(Node.bOverride_AdditionalMasks && Node.AdditionalMasks.Masks.ContainsByPredicate(HasName));
-	}
-
-	// Keep one key per evaluated mask configuration. This lets cameras and
-	// shots share the job cache without reusing another preset's RGB selectors.
 	static int32 HitProxyColorToIndex(const FColor& InColor)
 	{
 		return
@@ -706,334 +1118,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		return AllVectorLanesSet(VectorIntCompareEQ(RgbDiff, VectorIntSet1(0)));
 	}
 
-	struct FCustomMaskHitProxyLookup
-	{
-		// The direct table is bounded per immutable snapshot. A very sparse
-		// color range keeps its hash map, even with a 24-bit HitProxy key.
-		static constexpr int32 MaxDenseEntries = 32768;
-		TMap<int32, uint16> MappedIds;
-		TArray<uint16> DenseIds;
-		TSharedPtr<const FCustomMaskMembership> Membership;
-		int32 MinKey = 0;
-
-		FORCEINLINE uint16 Resolve(const int32 Key) const
-		{
-			if (!DenseIds.IsEmpty())
-			{
-				const uint32 Index = static_cast<uint32>(Key - MinKey);
-				return Index < static_cast<uint32>(DenseIds.Num()) ? DenseIds.GetData()[Index] : NoPrimitiveStencilId;
-			}
-			const uint16* Id = MappedIds.Find(Key);
-			return Id ? *Id : NoPrimitiveStencilId;
-		}
-	};
-
-	struct FCustomMaskSelectionKey
-	{
-		uint16 Stencil = 0;
-		TArray<uint8, TInlineAllocator<16>> ChannelBits;
-
-		bool operator==(const FCustomMaskSelectionKey& Other) const = default;
-
-		friend uint32 GetTypeHash(const FCustomMaskSelectionKey& Key)
-		{
-			return FCrc::MemCrc32(Key.ChannelBits.GetData(), Key.ChannelBits.Num(), GetTypeHash(Key.Stencil));
-		}
-	};
-
-	struct FCustomMaskHitProxyCache
-	{
-		TSharedPtr<const FCustomMaskHitProxyLookup> Cache;
-		TMap<int32, TSet<FPrimitiveComponentId>> SelectivePrimitives;
-		TMap<FPrimitiveComponentId, TWeakObjectPtr<const UPrimitiveComponent>> ComponentsById;
-		TSet<FPrimitiveComponentId> OpaquePrimitives;
-		TArray<TSet<FPrimitiveComponentId>> AttributeTargets;
-
-		bool bBuilt = false;
-		FCustomMaskHitProxyRegistry Registry;
-		bool bSelectionOverflow = false;
-
-		// Keep codes stable across the temporal samples that share an
-		// accumulator. Workers pin their immutable lookup and channel tables.
-		TMap<FCustomMaskSelectionKey, uint16> SelectionIds;
-		TSharedPtr<const FCustomMaskMembership> Membership;
-		uint16 NextOrdinal[2] = { NoPrimitiveStencilId, NoPrimitiveStencilId };
-
-		void ResetSelectionIds()
-		{
-			SelectionIds.Reset();
-			Membership.Reset();
-			NextOrdinal[0] = NextOrdinal[1] = NoPrimitiveStencilId;
-		}
-
-		uint16 ResolveSelection(const uint16 BaseId,
-			const FCustomMaskHitProxyAttributes& Attributes, TConstArrayView<FCompiledCustomMask> Masks,
-			TSharedPtr<FCustomMaskMembership>& UpdatedMembership)
-		{
-			const uint8 StencilId = static_cast<uint8>(BaseId);
-			FCustomMaskSelectionKey Key;
-			Key.Stencil = BaseId;
-			bool bNeedsNewId = false;
-			for (int32 MaskIndex = 0; MaskIndex < Masks.Num(); ++MaskIndex)
-			{
-				const FCompiledCustomMask& Mask = Masks[MaskIndex];
-				const uint8 Bits = Mask.GetChannelBits(StencilId, Attributes);
-				Key.ChannelBits.Add(Bits);
-				bNeedsNewId |= Bits != Mask.StencilChannelBits[StencilId];
-
-			}
-			if (!bNeedsNewId)
-			{
-				return BaseId;
-			}
-			if (const uint16* Found = SelectionIds.Find(Key))
-			{
-				return *Found;
-			}
-
-			// The foreground can filter translucent materials from opaque-only
-			// masks without changing the compact ID representation.
-			const bool bTranslucent = (BaseId & TranslucentStencilFlag) != 0;
-			uint16& Ordinal = NextOrdinal[bTranslucent];
-			const uint32 Id = (uint32(Ordinal & 0xff00) << 1) | (Ordinal & 0xff) | (BaseId & TranslucentStencilFlag);
-			if (Id >= CompactIdMask)
-			{
-				bSelectionOverflow = true;
-				return NoPrimitiveStencilId;
-			}
-			++Ordinal;
-			if (!UpdatedMembership)
-			{
-				UpdatedMembership = Membership
-					? MakeShared<FCustomMaskMembership>(*Membership) : MakeShared<FCustomMaskMembership>();
-				if (!Membership)
-				{
-					UpdatedMembership->ChannelBits.SetNum(Masks.Num());
-					for (int32 MaskIndex = 0; MaskIndex < Masks.Num(); ++MaskIndex)
-					{
-						TArray<uint8>& ChannelBits = UpdatedMembership->ChannelBits[MaskIndex];
-						ChannelBits.Append(Masks[MaskIndex].StencilChannelBits, NoPrimitiveStencilId + 1);
-					}
-				}
-			}
-			for (int32 MaskIndex = 0; MaskIndex < Masks.Num(); ++MaskIndex)
-			{
-				TArray<uint8>& ChannelBits = UpdatedMembership->ChannelBits[MaskIndex];
-				if (Id >= uint32(ChannelBits.Num()))
-				{
-					ChannelBits.SetNumZeroed(Id + 1, EAllowShrinking::No);
-				}
-				ChannelBits[Id] = Key.ChannelBits[MaskIndex];
-			}
-			SelectionIds.Add(MoveTemp(Key), static_cast<uint16>(Id));
-			return static_cast<uint16>(Id);
-		}
-
-		// A HitProxy color indexes UE's sparse registry, not an object's lifetime.
-		// Several colors (and new colors after a respawn) can name the same section.
-		// Keep the expensive selector result per binding, independently of slot churn.
-		struct FBinding
-		{
-			TWeakObjectPtr<const UPrimitiveComponent> Component;
-			TWeakObjectPtr<const AActor> Actor;
-			int32 Slot;
-			bool operator==(const FBinding&) const = default;
-			friend uint32 GetTypeHash(const FBinding& B)
-			{
-				return HashCombineFast(HashCombineFast(GetTypeHash(B.Component), GetTypeHash(B.Actor)), GetTypeHash(B.Slot));
-			}
-		};
-		struct FSource
-		{
-			FBinding Binding;
-			FPrimitiveComponentId Primitive;
-			uint64 Seen = 0;
-			uint16 BaseId = MAX_uint16;
-			uint16 Selection = NoPrimitiveStencilId;
-			FSoftObjectPath Material;
-			TArray<FName> ActorTags, ComponentTags;
-		};
-		struct FSlot
-		{
-			int32 Index, Source;
-			bool operator==(const FSlot&) const = default;
-		};
-		TSparseArray<FSource> Sources;
-		TMap<FBinding, int32> SourceIndices;
-		TArray<FSlot> Slots, ScratchSlots;
-		TArray<int32> ChangedSources;
-		uint64 TargetRevision = 0;
-		uint64 Epoch = 0;
-		bool bHasSelectiveMasks = false;
-		bool bMaterials = false, bActorTags = false, bComponentTags = false;
-
-		void UpdateFromHitProxies(TConstArrayView<FCompiledCustomMask> AllMasks, bool bUseAttributes, bool bForce,
-			double& CheckMs, double& PublishMs, int32& LookupUpdates, int32& TargetUpdates)
-		{
-			check(IsInGameThread());
-			const double Start = FPlatformTime::Seconds();
-			const TConstArrayView<FCompiledCustomMask> Masks = bUseAttributes ? AllMasks : TConstArrayView<FCompiledCustomMask>();
-			if (Epoch == 0)
-			{
-				bHasSelectiveMasks = AllMasks.ContainsByPredicate([](const FCompiledCustomMask& Mask) { return Mask.bUseSelectivePass; });
-				for (const auto& Mask : Masks)
-				{
-					for (const auto& Channel : Mask.Channels)
-					{
-						bMaterials |= !Channel.Materials.IsEmpty();
-						bActorTags |= !Channel.ActorTags.IsEmpty();
-						bComponentTags |= !Channel.ComponentTags.IsEmpty();
-					}
-				}
-			}
-			++Epoch;
-			bool bTargetsDirty = !Cache || bForce;
-			TSharedPtr<FCustomMaskMembership> NewMembership;
-			bSelectionOverflow = false;
-			const auto& Proxies = GetAllHitProxies();
-			ChangedSources.Reset();
-			int32 Cursor = 0, Visited = 0, MappedCount = 0;
-			bool bSlotsChanged = false;
-			// Scan allocated indices only. UE 5.7 exposes no registry revision or
-			// notification covering in-place stencil, blend and public tag mutations.
-			// Num() alone misses slot reuse. Ignore proxies that cannot affect a mask.
-			for (auto It = Proxies.CreateConstIterator(); It; ++It)
-			{
-				const auto* ActorProxy = HitProxyCast<HActor>(*It);
-				const UPrimitiveComponent* Component = ActorProxy ? ActorProxy->PrimComponent.Get() : nullptr;
-				if (!IsValid(Component))
-				{
-					const auto* Instance = HitProxyCast<HInstancedStaticMeshInstance>(*It);
-					Component = Instance ? Instance->Component : nullptr;
-					if (!IsValid(Component)) { continue; }
-				}
-				const AActor* Actor = bActorTags ? (ActorProxy && IsValid(ActorProxy->Actor) ? ActorProxy->Actor.Get() : Component->GetOwner()) : nullptr;
-				const int32 Slot = ActorProxy ? FMath::Max<int32>(INDEX_NONE, ActorProxy->MaterialIndex) : INDEX_NONE;
-				const int32 Index = It.GetIndex();
-				while (Cursor < Slots.Num() && Slots[Cursor].Index < Index) { ++Cursor; }
-				int32 SourceIndex = Cursor < Slots.Num() && Slots[Cursor].Index == Index ? Slots[Cursor].Source : INDEX_NONE;
-				const FSource* Old = SourceIndex >= 0 ? &Sources[SourceIndex] : nullptr;
-				if (!Old || Old->Binding.Component.Get() != Component || Old->Binding.Slot != Slot ||
-					Old->Binding.Actor != Actor)
-				{
-					FBinding Binding{Component, Actor, Slot};
-					if (const int32* Existing = SourceIndices.Find(Binding)) { SourceIndex = *Existing; }
-					else
-					{
-						SourceIndex = Sources.Add(FSource{Binding});
-						SourceIndices.Add(Binding, SourceIndex);
-					}
-				}
-				const FSlot Current{Index, SourceIndex};
-				if (!bSlotsChanged && (!Slots.IsValidIndex(MappedCount) || Slots[MappedCount] != Current))
-				{
-					// In the common case no slot array is allocated, copied or hashed.
-					// After the first mismatch, materialize just one replacement list.
-					bSlotsChanged = true;
-					ScratchSlots.Reset(Proxies.Num());
-					ScratchSlots.Append(Slots.GetData(), MappedCount);
-				}
-				if (bSlotsChanged) { ScratchSlots.Add(Current); }
-				++MappedCount;
-				auto& Source = Sources[SourceIndex];
-				if (Source.Seen == Epoch) { continue; }
-				Source.Seen = Epoch;
-				++Visited;
-				const auto Primitive = Component->GetPrimitiveSceneId();
-				const auto* Material = Component->GetMaterial(FMath::Max(0, Slot));
-				const uint16 Base = uint16(FMath::Clamp(Component->CustomDepthStencilValue, 0, 255)) |
-					(Material && IsTranslucentBlendMode(*Material) ? TranslucentStencilFlag : 0);
-				// Path selectors follow renames as well as material replacement. A
-				// stencil-only job never constructs paths or inspects either tag array.
-				const FSoftObjectPath Path = bMaterials && Material && (Slot >= 0 || Component->GetNumMaterials() == 1)
-					? FSoftObjectPath(Material) : FSoftObjectPath();
-				if (!bForce && Source.BaseId == Base && Source.Primitive == Primitive && Source.Material == Path &&
-					(!bActorTags || (Actor ? Source.ActorTags == Actor->Tags : Source.ActorTags.IsEmpty())) &&
-					(!bComponentTags || Source.ComponentTags == Component->ComponentTags))
-				{
-					continue;
-				}
-				bTargetsDirty = true;
-				Source.BaseId = Base;
-				Source.Primitive = Primitive;
-				Source.Material = Path;
-				if (bActorTags && Actor) { Source.ActorTags = Actor->Tags; }
-				else { Source.ActorTags.Reset(); }
-				if (bComponentTags) { Source.ComponentTags = Component->ComponentTags; }
-				ChangedSources.Add(SourceIndex);
-			}
-			if (Visited != Sources.Num())
-			{
-				for (auto It = Sources.CreateIterator(); It; ++It)
-				{
-					if (It->Seen != Epoch)
-					{
-						SourceIndices.Remove(It->Binding);
-						It.RemoveCurrent();
-					}
-				}
-				bTargetsDirty = true;
-			}
-			const bool bPublish = bTargetsDirty || bSlotsChanged || MappedCount != Slots.Num();
-			const double Checked = FPlatformTime::Seconds();
-			CheckMs += (Checked - Start) * 1000.;
-			bBuilt = true;
-			if (!bPublish) { return; }
-			if (bSlotsChanged) { Swap(Slots, ScratchSlots); }
-			else { Slots.SetNum(MappedCount, EAllowShrinking::No); }
-			for (int32 Index : ChangedSources)
-			{
-				auto& Source = Sources[Index];
-				Source.Selection = Masks.IsEmpty() ? Source.BaseId : ResolveSelection(Source.BaseId,
-					{Source.Material, Source.ActorTags, Source.ComponentTags}, Masks, NewMembership);
-			}
-			if (NewMembership) { Membership = MoveTemp(NewMembership); }
-			if (bTargetsDirty && bHasSelectiveMasks)
-			{
-				++TargetUpdates;
-				++TargetRevision;
-				SelectivePrimitives.Reset();
-				OpaquePrimitives.Reset();
-				ComponentsById.Reset();
-				AttributeTargets.SetNum(Masks.Num());
-				for (auto& Targets : AttributeTargets) { Targets.Reset(); }
-				for (const auto& Source : Sources)
-				{
-					SelectivePrimitives.FindOrAdd(uint8(Source.BaseId)).Add(Source.Primitive);
-					ComponentsById.Add(Source.Primitive, Source.Binding.Component);
-					if (!(Source.BaseId & TranslucentStencilFlag)) { OpaquePrimitives.Add(Source.Primitive); }
-					for (int32 M = 0; M < Masks.Num(); ++M)
-					{
-						if (!Masks[M].bUseSelectivePass) { continue; }
-						const uint8* Table = Membership ? Membership->ChannelBits[M].GetData() : Masks[M].StencilChannelBits;
-						if (Table[Source.Selection]) { AttributeTargets[M].Add(Source.Primitive); }
-					}
-				}
-			}
-			// Keep the sorted binding history private. A worker only needs the
-			// color-to-selection table and the append-only channel dictionary.
-			auto Lookup = MakeShared<FCustomMaskHitProxyLookup>();
-			Lookup->Membership = Membership;
-			// Registry iteration gives sorted indices. Build the dense lookup in
-			// place when possible; there is no intermediate hash table to discard.
-			const int32 Span = Slots.IsEmpty() ? 0 : Slots.Last().Index - Slots[0].Index + 1;
-			if (Span && Slots.Last().Index <= 0xffffff && Span <= FCustomMaskHitProxyLookup::MaxDenseEntries &&
-				Span <= FMath::Max<int64>(1024, int64(Slots.Num()) * 16))
-			{
-				Lookup->MinKey = Slots[0].Index;
-				Lookup->DenseIds.Init(NoPrimitiveStencilId, Span);
-				for (const auto Entry : Slots) { Lookup->DenseIds[Entry.Index - Lookup->MinKey] = Sources[Entry.Source].Selection; }
-			}
-			else
-			{
-				Lookup->MappedIds.Reserve(Slots.Num());
-				for (const auto Entry : Slots) { Lookup->MappedIds.Add(Entry.Index & 0xffffff, Sources[Entry.Source].Selection); }
-			}
-			Cache = MoveTemp(Lookup);
-			++LookupUpdates;
-			PublishMs += (FPlatformTime::Seconds() - Checked) * 1000.;
-		}
-	};
+	using FCustomMaskHitProxyCache = TCustomMaskHitProxyCache<FCustomMaskCPUBindings>;
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCustomMaskManualSelectiveTest, "MovieGraph.CustomMask.ManualSelectiveSettings",
@@ -1081,6 +1166,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		TestEqual(TEXT("separate warmup and output checks"), Checks, 2);
 		TOptional<HActor> Proxy, Replacement;
 		Proxy.Emplace(nullptr, nullptr, 0, 0);
+		++Time.TemporalSampleIndex;
 		TestFalse(TEXT("later temporal sample keeps its frame snapshot"), Changed());
 		TestEqual(TEXT("no second scan for that output frame"), Checks, 2);
 		++Time.OutputFrameNumber;
@@ -1096,6 +1182,88 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		Replacement.Reset();
 		++Time.OutputFrameNumber;
 		TestTrue(TEXT("removed proxy detected"), Changed());
+		return true;
+	}
+
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCustomMaskLayerCacheTest, "MovieGraph.CustomMask.LayerCacheCadence",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	bool FCustomMaskLayerCacheTest::RunTest(const FString&)
+	{
+		const auto Run = [this]<typename Bindings>(const TCHAR* Backend)
+		{
+			// Private layer list and real HActor registrations. All three proxies deliberately
+			// reuse one sparse ID. The two renderers execute their actual cache specializations.
+			auto* Layers = NewObject<UMovieGraphRenderLayerSubsystem>(NewObject<UWorld>());
+			const auto AddLayer = [Layers](FName Name)
+			{
+				auto* Layer = NewObject<UMovieGraphRenderLayer>(Layers);
+				Layer->SetRenderLayerName(Name);
+				return Layers->AddRenderLayer(Layer);
+			};
+			if (!TestTrue(TEXT("register first layer"), AddLayer(TEXT("Vehicle")))) { return; }
+
+			auto* Car = NewObject<UStaticMeshComponent>();
+			auto* Set = NewObject<UStaticMeshComponent>();
+			auto* ReplacementCar = NewObject<UStaticMeshComponent>();
+			Car->CustomDepthStencilValue = 17;
+			Set->CustomDepthStencilValue = 39;
+			ReplacementCar->CustomDepthStencilValue = 61;
+			TOptional<HActor> CarProxy, SetProxy, ReplacementProxy;
+			CarProxy.Emplace(nullptr, Car, 0, 0);
+			const int32 Key = HitProxyColorToIndex(CarProxy->Id.GetColor());
+
+			TCustomMaskHitProxyCache<Bindings> Vehicle, Environment;
+			FCustomMaskCacheStats VehicleStats, SetStats;
+			FMovieGraphTimeStepData Time{};
+			Time.TemporalSampleCount = 15;
+			Time.SpatialSampleCount = 2;
+			const auto Submit = [&](auto& Cache, FCustomMaskCacheStats& Stats)
+			{
+				Cache.BeginTemporal(Time, Layers);
+				for (Time.SpatialSampleIndex = 0; Time.SpatialSampleIndex < Time.SpatialSampleCount; ++Time.SpatialSampleIndex)
+				{
+					Cache.Refresh(Time, {}, false, Stats);
+				}
+			};
+			for (Time.TemporalSampleIndex = 0; Time.TemporalSampleIndex < Time.TemporalSampleCount; ++Time.TemporalSampleIndex)
+			{
+				Submit(Vehicle, VehicleStats);
+			}
+			TestEqual(TEXT("one layer, 15 temporals, two spatial samples: one scan"), VehicleStats.SignatureChecks, 1);
+			TestEqual(TEXT("one published lookup"), VehicleStats.LookupUpdates, 1);
+			const auto FirstLookup = Vehicle.Cache;
+			TestEqual(TEXT("visible vehicle mask"), FirstLookup->Resolve(Key), uint16(17));
+
+			if (!TestTrue(TEXT("register second layer"), AddLayer(TEXT("Environment")))) { return; }
+			VehicleStats = {};
+			++Time.OutputFrameNumber;
+			CarProxy.Reset();
+			for (Time.TemporalSampleIndex = 0; Time.TemporalSampleIndex < Time.TemporalSampleCount; ++Time.TemporalSampleIndex)
+			{
+				const bool bReplaceCar = Time.TemporalSampleIndex >= 7;
+				auto& Visible = bReplaceCar ? ReplacementProxy : CarProxy;
+				Visible.Emplace(nullptr, bReplaceCar ? ReplacementCar : Car, 0, 0);
+				TestEqual(TEXT("vehicle occupies original sparse ID"), HitProxyColorToIndex(Visible->Id.GetColor()), Key);
+				Submit(Vehicle, VehicleStats);
+				TestEqual(TEXT("vehicle maps to the active component"), Vehicle.Cache->Resolve(Key), bReplaceCar ? uint16(61) : uint16(17));
+				Visible.Reset();
+
+				SetProxy.Emplace(nullptr, Set, 0, 0);
+				TestEqual(TEXT("environment reuses vehicle sparse ID"), HitProxyColorToIndex(SetProxy->Id.GetColor()), Key);
+				Submit(Environment, SetStats);
+				TestEqual(TEXT("other layer maps to its own component"), Environment.Cache->Resolve(Key), uint16(39));
+				SetProxy.Reset();
+			}
+			TestEqual(TEXT("multi-layer vehicle scans once per temporal"), VehicleStats.SignatureChecks, 15);
+			TestEqual(TEXT("multi-layer environment scans once per temporal"), SetStats.SignatureChecks, 15);
+			TestEqual(TEXT("only the replaced vehicle publishes"), VehicleStats.LookupUpdates, 1);
+			TestEqual(TEXT("unchanged environment publishes only its first lookup"), SetStats.LookupUpdates, 1);
+			TestEqual(TEXT("earlier worker keeps its original ID mapping"), FirstLookup->Resolve(Key), uint16(17));
+			AddInfo(FString::Printf(TEXT("%s: 15 temporals x 2 spatial; signature scans single=1, vehicle=%d, environment=%d; vehicle publications=%d"),
+				Backend, VehicleStats.SignatureChecks, SetStats.SignatureChecks, VehicleStats.LookupUpdates));
+		};
+		Run.operator()<FCustomMaskCPUBindings>(TEXT("CPU"));
+		Run.operator()<FCustomMaskGPUBindings>(TEXT("GPU"));
 		return true;
 	}
 
@@ -2457,6 +2625,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		FCustomMaskBitmapPlan BackgroundBitmaps;
 		TArray<FSelectivePassPlan> SelectivePasses;
 		TArray<FSelectiveOutputRoute> SelectiveOutputs;
+		int32 RequestedSelectiveMasks = 0;
 		int32 NumSelectivePasses = 0;
 		bool bDetailedTiming = false;
 	};
@@ -2505,34 +2674,11 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			FCriticalSection Mutex;
 			TMap<int32, FCombinedMaskFrame> Frames;
 			TMap<int32, double> FirstSubmitSeconds;
-			// Only a delayed renderer with a changing scene needs to retrieve a
-			// previous temporal's lookup. All spatial draws in that temporal use it.
-			TMap<int32, TMap<int32, TSharedPtr<const FCustomMaskHitProxyLookup>>> DelayedLookupsByFrame;
 			TSet<int32> DirectFramesInFlight;
 			int64 PendingBitmapBytes = 0;
 		};
 		TSharedPtr<FMaskCombinationState, ESPMode::ThreadSafe> Combination;
 	};
-
-	// Submit each CPU-composited mask as a separate MovieGraph output pass so
-	// downstream nodes receive the same named-mask contract as other renderers.
-	static void SubmitCustomMask(
-		UE::MovieGraph::IMovieGraphOutputMerger& OutputMerger,
-		const UE::MovieGraph::FMovieGraphSampleState& Sample,
-		const FString& MaskName, FIntPoint Size, TArray64<FColor>&& Pixels)
-	{
-		auto Payload = Sample.Copy();
-		Payload->TraversalContext.RenderDataIdentifier.SubResourceName = MaskName;
-		Payload->LayerNameOverride = MaskName;
-		Payload->CompositingSortOrder += 100;
-		Payload->bAllowOCIO = false;
-		Payload->bAllowsCompositing = false;
-		Payload->bIsBeautyPass = false;
-		// Keep the sample's actual overscan and aperture with the full accumulated image.
-		check(Size == Payload->OverscannedResolution && Pixels.Num() == int64(Size.X) * Size.Y);
-		OutputMerger.OnCompleteRenderPassDataAvailable_AnyThread(
-			MakeUnique<TImagePixelData<FColor>>(Size, MoveTemp(Pixels), Payload));
-	}
 
 	static void AccumulateCustomMaskSample(
 		TUniquePtr<FImagePixelData>&& InPixelData,
@@ -2736,7 +2882,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					SampleStatePayload->TraversalContext.Time.OutputFrameNumber, FirstSubmitSeconds);
 				MaskArgs->Combination->Frames.Remove(
 					SampleStatePayload->TraversalContext.Time.OutputFrameNumber);
-				MaskArgs->Combination->DelayedLookupsByFrame.Remove(SampleStatePayload->TraversalContext.Time.OutputFrameNumber);
 			}
 		}
 		const FIntPoint OutputSize = SampleStatePayload->AccumulatorResolution;
@@ -3424,6 +3569,79 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		TArray<UE::Tasks::FTask> Tasks;
 	};
 
+	// Per camera/layer/output frame. Record only counters and existing decisions.
+	// Formatting and selecting one representative reason happen when the frame ends.
+	struct FSelectiveMergeStats
+	{
+		int32 SourceViews = 0;
+		int32 MinDrawsPerTemporal = MAX_int32, MaxDrawsPerTemporal = 0;
+		bool bMultipleDrawsPerView = false;
+		bool bSettingsLimited = false, bCoverageLimited = false, bOverlap = false, bViewRejected = false;
+		const TCHAR* ViewLimit = nullptr;
+
+		void EndTemporal(int32 Views, int32 Draws)
+		{
+			if (Views == 0) { return; }
+			MinDrawsPerTemporal = FMath::Min(MinDrawsPerTemporal, Draws);
+			MaxDrawsPerTemporal = FMath::Max(MaxDrawsPerTemporal, Draws);
+			bMultipleDrawsPerView |= Draws > Views;
+		}
+
+		FString Describe(int32 Masks, int32 Unique, int32 Draws, int32 SharedSaved, int32 Absent) const
+		{
+			const int64 Before = int64(Masks) * SourceViews;
+			const int64 RuleSaved = int64(Masks - Unique) * SourceViews;
+			const TCHAR* Result = TEXT("noSelective");
+			const TCHAR* Reason = TEXT("none");
+			if (Masks > 0)
+			{
+				if (SourceViews == 0) { Result = TEXT("noView"); }
+				else if (Draws == 0 && Absent > 0) { Result = TEXT("skipped"); }
+				else if (Masks == 1) { Result = TEXT("notNeeded"); }
+				else if (RuleSaved + SharedSaved == 0) { Result = TEXT("unmerged"); }
+				else { Result = bMultipleDrawsPerView ? TEXT("partial") : TEXT("merged"); }
+			}
+			if (Masks > 1 && Draws > 0 && bMultipleDrawsPerView)
+			{
+				if (bViewRejected) { Reason = TEXT("actualViewRejected"); }
+				else if (ViewLimit) { Reason = ViewLimit; }
+				else if (bSettingsLimited) { Reason = TEXT("settings"); }
+				else if (bOverlap) { Reason = TEXT("regionOverlap"); }
+				else if (bCoverageLimited) { Reason = TEXT("coverageUnavailable"); }
+				else { Reason = TEXT("noCompatibleGroup"); }
+			}
+			else if (Masks > 1 && Draws > 0 && RuleSaved + SharedSaved == 0 && Absent > 0)
+			{
+				Reason = TEXT("noVisiblePartner");
+			}
+			return FString::Printf(TEXT("result=%s masksBefore=%d uniqueAfterRules=%d sampleViews=%d drawsBefore=%lld drawsAfter=%d afterMinPerTemporal=%d afterMaxPerTemporal=%d ruleSaved=%lld sharedDrawsSaved=%d absentDrawsSkipped=%d reason=%s"),
+				Result, Masks, Unique, SourceViews, Before, Draws, MinDrawsPerTemporal == MAX_int32 ? 0 : MinDrawsPerTemporal,
+				MaxDrawsPerTemporal, RuleSaved, SharedSaved, Absent, Reason);
+		}
+	};
+
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCustomMaskSelectiveMergeLogTest, "MovieGraph.CustomMask.SelectiveMergeLog",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	bool FCustomMaskSelectiveMergeLogTest::RunTest(const FString&)
+	{
+		FSelectiveMergeStats Stats;
+		Stats.SourceViews = 2;
+		Stats.EndTemporal(1, 1);
+		Stats.bOverlap = true;
+		TestTrue(TEXT("all rules share, incidental limits omitted"), Stats.Describe(3, 1, 2, 0, 0).Contains(TEXT("result=merged")) &&
+			Stats.Describe(3, 1, 2, 0, 0).EndsWith(TEXT("reason=none")));
+		Stats.EndTemporal(1, 2);
+		TestEqual(TEXT("partial merge reports actual totals, range and representative cause"), Stats.Describe(3, 2, 3, 1, 0),
+			FString(TEXT("result=partial masksBefore=3 uniqueAfterRules=2 sampleViews=2 drawsBefore=6 drawsAfter=3 afterMinPerTemporal=1 afterMaxPerTemporal=2 ruleSaved=2 sharedDrawsSaved=1 absentDrawsSkipped=0 reason=regionOverlap")));
+		TestTrue(TEXT("individual fallback retains its reason"), Stats.Describe(2, 2, 4, 0, 0).StartsWith(TEXT("result=unmerged")));
+		TestTrue(TEXT("absent targets do not count as merges"), Stats.Describe(2, 2, 0, 0, 4).StartsWith(TEXT("result=skipped")));
+		TestTrue(TEXT("zero masks and a single mask are separate cases"), Stats.Describe(0, 0, 0, 0, 0).StartsWith(TEXT("result=noSelective")) &&
+			Stats.Describe(1, 1, 2, 0, 0).StartsWith(TEXT("result=notNeeded")));
+		return true;
+	}
+#endif
+
 	struct FMovieGraphCustomMaskPass final
 		: UE::MovieGraph::Rendering::FMovieGraphDeferredPass
 	{
@@ -3504,11 +3722,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			check(ParentNode);
 			if (bDirectReadback) { DirectReadbacks.Configure(ParentNode->ReadbackSlots); }
 			bSkipRenderingDuringWarmUp = ParentNode->bSkipRenderingDuringWarmUp;
-			CacheUpdateMode = ParentNode->CacheUpdateMode;
-			bNeedsDelayedLookups = FramesToDelayPostSubmission > 0;
 			TArray<FText> Errors;
 			auto Masks = MakeShared<TArray<FCompiledCustomMask>>();
-			EvaluateMaskLists(*ParentNode, Errors, &*Masks);
+			FCustomMaskLists(*ParentNode).Evaluate(Errors, &*Masks);
 			if (!Errors.IsEmpty())
 			{
 				// Graph preflight reports invalid names before rendering. Keep
@@ -3571,7 +3787,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			PassPlan.Reset();
 			SelectiveReadbackHistory.Reset();
 			DeferredHistoryFrame.Reset();
-			SelectionFrame.Reset();
 			SelectiveShareCandidates.Reset();
 			EquivalentGroups.Reset();
 			ActiveCoverage.Reset();
@@ -3631,6 +3846,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				HoldingFrame = InTimeData.OutputFrameNumber;
 			}
 			LastHoldTemporal = InTimeData.TemporalSampleIndex;
+			const int32 PreviousSourceViews = TransferStats.Merge.SourceViews;
+			const int32 PreviousSelectiveDraws = TransferStats.SelectiveDraws;
 			const double WaitMsBeforeTemporal = TransferStats.SubmitWaitMs;
 			ReportReadbackFailure();
 			if (bSelectiveReadbackFailed)
@@ -3645,12 +3862,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				MaintainRenderTargets(InTimeData, true);
 				return;
 			}
-			HitProxyCache->bBuilt = false;
-			// Preserve ordinals while any temporal sample in a frame can contribute.
-			// Compact at a frame boundary only if the dictionary is under pressure.
-			bResetSelectionDictionary = SelectionFrame != InTimeData.OutputFrameNumber &&
-				(HitProxyCache->SelectionIds.Num() > 8192 || CacheUpdateMode == EMovieGraphCustomMaskCacheUpdateMode::EverySample);
-			SelectionFrame = InTimeData.OutputFrameNumber;
+			HitProxyCache->BeginTemporal(InTimeData, GetRenderer()->GetWorld()->GetSubsystem<UMovieGraphRenderLayerSubsystem>());
 
 #if WITH_EDITOR
 			UEditorPerProjectUserSettings* EditorSettings =
@@ -3669,7 +3881,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			bAllowViewTargetReuse = bDirectReadback && bSkipRenderingDuringWarmUp && !Settings->GetWriteAllSamples() &&
 				Settings->GetTileCount() == FIntPoint(1, 1) && Settings->GetTileOverlapPercentage() == 0.f;
 			const bool bCanHold = bAllowViewTargetReuse && !InTimeData.bDiscardOutput && !InTimeData.bIsLastTemporalSampleForFrame &&
-				Settings->GetNumSpatialSamples() == 1 && Settings->GetTileCount() == FIntPoint(1, 1);
+				Settings->GetNumSpatialSamples() == 1;
 			const auto RenderPass = [&](const int32 PassIndex)
 			{
 				CurrentPassIndex = PassIndex;
@@ -3725,10 +3937,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 #endif
 				return;
 			}
-			if (bNeedsDelayedLookups)
+			if (!InTimeData.bDiscardOutput)
 			{
-				FScopeLock Lock(&Combination->Mutex);
-				Combination->DelayedLookupsByFrame.FindOrAdd(InTimeData.OutputFrameNumber).Add(InTimeData.TemporalSampleIndex, HitProxyCache->Cache);
+				TransferStats.Merge.bSettingsLimited |= bReferenceDraws || !bAllowViewTargetReuse;
 			}
 			int32 NextGroup = 0;
 			for (const int32 PassIndex : PassPlan->RequiredPasses)
@@ -3756,23 +3967,34 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 							SharedSelectivePasses.Add(Member.PassIndex);
 						}
 					}
+					else if (ActiveSelectiveGroup)
+					{
+						TransferStats.Merge.bViewRejected = true;
+					}
 					ActiveSelectiveGroup = nullptr;
 				}
 			}
 			SharedSelectivePasses.Reset();
+			if (!InTimeData.bDiscardOutput)
+			{
+				TransferStats.Merge.EndTemporal(TransferStats.Merge.SourceViews - PreviousSourceViews, TransferStats.SelectiveDraws - PreviousSelectiveDraws);
+			}
 			MaintainRenderTargets(InTimeData, false);
 			if (InTimeData.bIsLastTemporalSampleForFrame || bSelectiveReadbackFailed)
 			{
 				FlushHeldReadbacks();
 				if (!InTimeData.bDiscardOutput && !bSelectiveReadbackFailed)
 				{
+					UE_LOG(LogMovieGraphCustomMask, Display, TEXT("[CustomMaskPerf] Stage=SelectiveMerge layer=%s camera=%s frame=%d %s"),
+						*LayerData.LayerName, *LayerData.CameraName, HoldingFrame, *TransferStats.Merge.Describe(PassPlan->RequestedSelectiveMasks,
+							PassPlan->NumSelectivePasses, TransferStats.SelectiveDraws, TransferStats.SharedDrawsSaved, TransferStats.AbsentDrawsSaved));
 					UE_LOG(LogMovieGraphCustomMask, Display,
 						TEXT("[CustomMaskPerf] Stage=FrameTransfer layer=%s camera=%s frame=%d readback=%s directReadbackSlots=%d copies=%d bytes=%lld equalGroupCopies=%d equalGroupRawBytes=%lld equalGroupSavedRawBytes=%lld heldBytesSaved=%lld sharedDrawsSaved=%d sharedCopiesSaved=%d submitStalls=%d maxSubmitWaitMs=%.3f submitWaitMs=%.3f finalTemporalSubmitWaitMs=%.3f hitProxySignatureChecks=%d hitProxyCheckMs=%.3f hitProxyPublishMs=%.3f lookupUpdates=%d targetUpdates=%d selectiveGroupMs=%.3f selectiveDraws=%d emptyRegionSamples=%d offscreenDrawsSaved=%d absentDrawsSaved=%d blockerDraws=0 projections=%d broadChecks=%d narrowChecks=%d projectMs=%.3f broadMs=%.3f narrowMs=%.3f"),
 						*LayerData.LayerName, *LayerData.CameraName, HoldingFrame, bDirectReadback ? TEXT("direct") : TEXT("surfaceQueue"), bDirectReadback ? DirectReadbacks.GetSlotCount() : 0, TransferStats.Copies, TransferStats.Bytes,
 						TransferStats.EqualGroupCopies, TransferStats.EqualGroupRawBytes, TransferStats.EqualGroupSavedRawBytes,
 						TransferStats.HeldBytesSaved, TransferStats.SharedDrawsSaved, TransferStats.SharedCopiesSaved, TransferStats.SubmitStalls, TransferStats.MaxSubmitWaitMs,
 						TransferStats.SubmitWaitMs, TransferStats.SubmitWaitMs - WaitMsBeforeTemporal,
-						TransferStats.SignatureChecks, TransferStats.CheckMs, TransferStats.PublishMs, TransferStats.LookupUpdates, TransferStats.TargetUpdates, TransferStats.GroupMs, TransferStats.SelectiveDraws, TransferStats.EmptyRegionSamples, TransferStats.OffscreenDrawsSaved, TransferStats.AbsentDrawsSaved,
+						TransferStats.HitProxies.SignatureChecks, TransferStats.HitProxies.CheckMs, TransferStats.HitProxies.PublishMs, TransferStats.HitProxies.LookupUpdates, TransferStats.HitProxies.TargetUpdates, TransferStats.GroupMs, TransferStats.SelectiveDraws, TransferStats.EmptyRegionSamples, TransferStats.OffscreenDrawsSaved, TransferStats.AbsentDrawsSaved,
 						TransferStats.Projections, TransferStats.BroadChecks, TransferStats.NarrowChecks,
 						bDetailedTiming ? TransferStats.ProjectMs : -1., bDetailedTiming ? TransferStats.BroadMs : -1.,
 						bDetailedTiming ? TransferStats.NarrowMs : -1.);
@@ -4317,9 +4539,10 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					}
 				}
 			};
-			if (!InInitData.TimeData.bDiscardOutput && CurrentPassIndex >= 2)
+			if (!InInitData.TimeData.bDiscardOutput)
 			{
-				++TransferStats.SelectiveDraws;
+				if (CurrentPassIndex == 0) { ++TransferStats.Merge.SourceViews; }
+				else if (CurrentPassIndex >= 2) { ++TransferStats.SelectiveDraws; }
 			}
 			if (CurrentPassIndex >= 2)
 			{
@@ -4397,11 +4620,19 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					}
 				}
 			}
+			if (CurrentPassIndex == 1 && PassPlan && PassPlan->NumSelectivePasses > 1 && SamplingParams.SpatialSampleCount != 1)
+			{
+				TransferStats.Merge.bSettingsLimited = true;
+			}
 			if (CurrentPassIndex == 1 && ShouldPlanSelectiveSharing(InInitData.TimeData) && SamplingParams.SpatialSampleCount == 1)
 			{
 				const double Start = FPlatformTime::Seconds();
 				PlanEquivalentSelectiveDraws();
-				if (!CheckSelectiveCropView(*InOutFamily, *View, InCameraInfo, FullRect))
+				if (const TCHAR* Failure = CheckSelectiveCropView(*InOutFamily, *View, InCameraInfo, FullRect))
+				{
+					TransferStats.Merge.ViewLimit = Failure;
+				}
+				else
 				{
 					PlanSelectiveSharing(*View, InInitData.TimeData, FullRect);
 				}
@@ -4492,7 +4723,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			if (!HitProxyCache->bBuilt)
 			{
 				// Renderer modifiers can replace HitProxy IDs as a sample is rendered.
-				// The cache policy makes the accuracy-versus-scan-cost choice explicit.
+				// Capture once for this layer and cache interval, after its first submission.
 				RefreshHitProxyCache(InSampleState.TraversalContext.Time);
 			}
 			// Publish the immutable plan before any accumulation task can
@@ -4532,18 +4763,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// Normal submissions already have the correct immutable lookup on
 			// the game thread. A worker pins it directly, including held copies.
 			Args->CacheData = HitProxyCache->Cache;
-			if (bNeedsDelayedLookups)
-			{
-				const auto& Time = InSampleState.TraversalContext.Time;
-				FScopeLock Lock(&Combination->Mutex);
-				if (const auto* Frame = Combination->DelayedLookupsByFrame.Find(Time.OutputFrameNumber))
-				{
-					if (const auto* Snapshot = Frame->Find(Time.TemporalSampleIndex))
-					{
-						Args->CacheData = *Snapshot;
-					}
-				}
-			}
 			const FString& SubResource = InSampleState.TraversalContext.RenderDataIdentifier.SubResourceName;
 			Args->PassIndex = GetMaskPassIndex(SubResource);
 			Args->PassPlan = PassPlan;
@@ -5004,6 +5223,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					Candidates.Add({PassIndex, Shape.Rect.Get(FIntRect(0, 0, 0, 0))});
 				}
 			}
+			// Both counts already exist. No extra projection or pairwise test for the log.
+			const int32 ExactGroups = SelectiveShareCandidates.Num();
+			TransferStats.Merge.bCoverageLimited |= Candidates.Num() + Equivalent.Num() < PassPlan->NumSelectivePasses;
 			// Place the less flexible, larger regions first, as in the diagnostic estimate.
 			Candidates.Sort([](const FSelectiveMaskCandidate& A, const FSelectiveMaskCandidate& B)
 			{
@@ -5026,6 +5248,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				}
 				Group->Add(Candidate);
 			}
+			TransferStats.Merge.bOverlap |= SelectiveShareCandidates.Num() > ExactGroups + 1;
 			PrepareSharedGroups();
 
 		}
@@ -5234,7 +5457,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// creates a fictitious one-pixel sliver for entirely offscreen meshes.
 			FVector2D Min = FVector2D::ZeroVector, Max = FVector2D::ZeroVector;
 			int32 FrontCorners = 0;
-			const auto* WeakComponent = HitProxyCache->ComponentsById.Find(Id);
+			const auto* WeakComponent = HitProxyCache->Renderer.ComponentsById.Find(Id);
 			const UPrimitiveComponent* Primitive = WeakComponent ? WeakComponent->Get() : nullptr;
 			// Exact static mesh components have an asset-space bound.
 			// Skinned, instanced, or otherwise deformed geometry needs
@@ -5401,18 +5624,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 
 		void RefreshHitProxyCache(const FMovieGraphTimeStepData& Time) const
 		{
-			const bool bEverySample = CacheUpdateMode == EMovieGraphCustomMaskCacheUpdateMode::EverySample;
-			if (!bEverySample && !HitProxyCache->Registry.HasChanged(Time, TransferStats.SignatureChecks, TransferStats.CheckMs))
-			{
-				HitProxyCache->bBuilt = true;
-				return;
-			}
-			// Stable registries keep their dictionary, even when it is large.
-			if (bResetSelectionDictionary) { HitProxyCache->ResetSelectionIds(); }
-			HitProxyCache->UpdateFromHitProxies(
-				MakeArrayView(*CompiledMasks), bUseAttributeSelectors,
-				bResetSelectionDictionary || bEverySample,
-				TransferStats.CheckMs, TransferStats.PublishMs, TransferStats.LookupUpdates, TransferStats.TargetUpdates);
+			HitProxyCache->Refresh(Time, *CompiledMasks, bUseAttributeSelectors, TransferStats.HitProxies);
 			if (HitProxyCache->bSelectionOverflow)
 			{
 				UE_LOG(LogMovieGraphCustomMask, Error,
@@ -5527,6 +5739,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				}
 			}
 			const int32 UniqueSelectiveCount = Plan->RequiredPasses.Num() - FirstSelective;
+			Plan->RequestedSelectiveMasks = RequestedSelectiveCount;
 			Plan->NumSelectivePasses = UniqueSelectiveCount;
 			UE_LOG(LogMovieGraphCustomMask, Display,
 				TEXT("[CustomMaskPerf] Stage=SelectivePlan layer=%s camera=%s requestedSelective=%d uniqueSelective=%d savedPerSubframe=%d planCpuMs=%.3f masks=%d foregroundBitmaps=%d backgroundBitmaps=%d"),
@@ -5549,10 +5762,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		FCustomMaskRenderGeometry MaskGeometry;
 		bool bSkipRenderingDuringWarmUp = true;
 		bool bUseAttributeSelectors = false;
-		bool bResetSelectionDictionary = false;
-		TOptional<int32> SelectionFrame;
 		bool bDirectReadback = false;
-		bool bNeedsDelayedLookups = false;
 		mutable bool bUsedDirectReadback = false;
 		struct FSelectiveMaskReadbackHistory
 		{
@@ -5599,6 +5809,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		// overlap; these byte counts can be compared without detailed timing.
 		struct FFrameTransferStats
 		{
+			FSelectiveMergeStats Merge;
 			int64 Bytes = 0;
 			int64 HeldBytesSaved = 0;
 			int32 EqualGroupCopies = 0;
@@ -5608,9 +5819,10 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			double MaxSubmitWaitMs = 0.;
 			int32 SharedDrawsSaved = 0;
 			int32 SharedCopiesSaved = 0;
-			double CheckMs = 0, PublishMs = 0, GroupMs = 0, ProjectMs = 0, BroadMs = 0, NarrowMs = 0;
+			double GroupMs = 0, ProjectMs = 0, BroadMs = 0, NarrowMs = 0;
 			int32 Projections = 0, BroadChecks = 0, NarrowChecks = 0;
-			int32 SignatureChecks = 0, LookupUpdates = 0, TargetUpdates = 0, SelectiveDraws = 0;
+			FCustomMaskCacheStats HitProxies;
+			int32 SelectiveDraws = 0;
 			double SubmitWaitMs = 0.0;
 		};
 		mutable FFrameTransferStats TransferStats;
@@ -5632,8 +5844,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		mutable TSharedPtr<const FCustomMaskPassPlan> PassPlan;
 		TSharedPtr<FCustomMaskAccumulationArgs::FMaskCombinationState,
 			ESPMode::ThreadSafe> Combination;
-		EMovieGraphCustomMaskCacheUpdateMode CacheUpdateMode =
-			EMovieGraphCustomMaskCacheUpdateMode::OncePerRenderJob;
 	};
 }
 
@@ -5644,6 +5854,12 @@ UMovieGraphCustomMaskNode::
 	// Keep it distinct while both versions can be present in one graph.
 	RendererName = TEXT("CustomMask");
 	RendererSubName = TEXT("DYNAMIC");
+}
+
+void UMovieGraphCustomMaskNode::PostLoad()
+{
+	Super::PostLoad();
+	UE::MoviePipelineExtensions::Private::RemoveLegacyCachePin(*this);
 }
 
 FEngineShowFlags
@@ -5746,7 +5962,7 @@ bool UMovieGraphCustomMaskNode::
 		OutValidationErrors);
 
 	const int32 ErrorCount = OutValidationErrors.Num();
-	UE::MoviePipelineExtensions::Private::CustomMask::EvaluateMaskLists(*this, OutValidationErrors);
+	UE::MoviePipelineExtensions::Private::FCustomMaskLists(*this).Evaluate(OutValidationErrors);
 	bHasErrors |= OutValidationErrors.Num() != ErrorCount;
 
 	return bHasErrors;
@@ -5811,7 +6027,7 @@ void UMovieGraphCustomMaskNode::SetupImpl(const FMovieGraphRenderPassSetupData& 
 	for (const FMovieGraphRenderPassLayerData& Layer : InSetupData.Layers)
 	{
 		const auto* Node = Cast<UMovieGraphCustomMaskNode>(Layer.RenderPassNode.Get());
-		if (Node && UE::MoviePipelineExtensions::Private::CustomMask::HasNamedMasks(*Node))
+		if (Node && UE::MoviePipelineExtensions::Private::FCustomMaskLists(*Node).HasNamedMasks())
 		{
 			ActiveSetup.Layers.Add(Layer);
 		}

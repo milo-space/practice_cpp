@@ -2517,7 +2517,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		const FIntPoint Size(195, 35);
 		const FIntRect Full(FIntPoint::ZeroValue, Size);
 		auto Map = MakeShared<FCustomMaskHitProxyLookup>();
-		Map->DenseIds = {0, 1, 2, 3};
+		// Slot zero belongs to a real selected primitive; the view clears to white.
+		Map->DenseIds = {1, 0, 2, 3};
 		FCompiledCustomMask Mask;
 		Mask.StencilChannelBits[1] = 5;
 		Mask.StencilChannelBits[2] = 2;
@@ -2542,8 +2543,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				for (int32 Col = 0; Col < Size.X; ++Col)
 				{
 					const bool bHit = T != 0 && T != 6 && Col >= Start + Row/4 && Col < Start + 42;
-					const uint8 Id = bHit ? 1 + (Row >= 20) : ((Col+Row+T)%3 ? 0 : 3);
-					Raw.Add(FColor(0,0,Id));
+					const FColor Hit = Row < 20 ? FColor::Black : FColor(0,0,2);
+					const FColor Background = (Col+Row+T)%3 ? FColor::White : FColor(0,0,3);
+					Raw.Add(bHit ? Hit : Background);
 				}
 			}
 			const FVector2D Shift(double(T+1)/8., double(7-T)/8.);
@@ -2568,7 +2570,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				const FIntRect Regions[] = {
 					FIntRect(Start - 2, 0, Start + 24, Size.Y),
 					FIntRect(Start + 16, 0, Start + 45, Size.Y) };
-				for (int32 Row = 0; Row < Size.Y; ++Row) { Raw[Row * Size.X + Start + 57] = FColor(0,0,1); }
+				for (int32 Row = 0; Row < Size.Y; ++Row) { Raw[Row * Size.X + Start + 57] = FColor::Black; }
 				New.Add(Rows, Map, Size, Read, MakeArrayView(Regions), Shift, true, X,Y, true);
 			}
 			else { New.Add(Rows, Map, Size, Read, MakeArrayView(&Dest,1), Shift, true, X,Y); }
@@ -3659,6 +3661,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			bool bSortedByX = false;
 			int64 ComponentReadPixels = 0;
 			bool bProvenEmpty = false;
+			bool bWhiteClearOnly = false;
 			// For a small projection, scan inline storage only when an actual
 			// overlap is found. Larger masks index IDs once per projected view.
 			TArray<uint32> SortedIds;
@@ -4218,11 +4221,11 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				// and view checks. Keep delivery in the regular FIFO with a single
 				// pixel; the sparse frame receives just this temporal's normalization mass.
 				const bool bZeroCoverage = bRegionSample &&
-					Bounds.bProvenEmpty && SupportsRegionCoverage(Args->PassIndex, Time) &&
+					Bounds.bProvenEmpty && SupportsRegionCoverage(Args->PassIndex, Time, Bounds) &&
 					(Time.TemporalSampleIndex == 0 || ActiveCoverage.Contains(Args->PassIndex));
 				const bool bStartForSharing = Time.TemporalSampleIndex == 0 && ShouldPlanSelectiveSharing(Time) &&
 					bRegionSample &&
-					(bUseBounds || (bMayProjectLater && SupportsRegionCoverage(Args->PassIndex, Time)));
+					(bUseBounds || (bMayProjectLater && SupportsRegionCoverage(Args->PassIndex, Time, Bounds)));
 				const bool bSmallRegion = bUseBounds && FMath::Min(CountPixels(*Bounds.Rect), Bounds.ComponentReadPixels) < CountPixels(FullRect) * 3 / 4;
 				if (bZeroCoverage || bStartForSharing || bSmallRegion || ActiveCoverage.Contains(Args->PassIndex) || (bUseBounds && ValidatedSharedCopyRect))
 				{
@@ -4594,6 +4597,10 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				return;
 			}
 			const FIntRect FullRect(FIntPoint::ZeroValue, RenderTargetSize);
+			// ProjectSelectivePass requires a validated, full, single-tile view. UE
+			// clears that HitProxy view white. Only our letterbox can add a black border.
+			const bool bWhiteClearOnly = InOutFamily->EngineShowFlags.HitProxies &&
+				GetDirectReadbackContentSize(InCameraInfo, RenderTargetSize) == RenderTargetSize;
 			if (CurrentPassIndex == 1 && InInitData.TimeData.TemporalSampleIndex == 0)
 			{
 				// A full reference pays for itself only if several small views
@@ -4610,7 +4617,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 					{
 						if (Pass >= 2)
 						{
-							const auto Bounds = ProjectSelectivePass(Pass, *View, FullRect);
+							const auto Bounds = ProjectSelectivePass(Pass, *View, FullRect, bWhiteClearOnly);
 							if (Bounds.Rect.IsSet() && CountPixels(*Bounds.Rect) <= CountPixels(FullRect) / 8 && ++SmallPasses == 2)
 							{
 								DeferredHistoryFrame = InInitData.TimeData.OutputFrameNumber;
@@ -4634,7 +4641,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				}
 				else
 				{
-					PlanSelectiveSharing(*View, InInitData.TimeData, FullRect);
+					PlanSelectiveSharing(*View, InInitData.TimeData, FullRect, bWhiteClearOnly);
 				}
 				TransferStats.GroupMs += (FPlatformTime::Seconds() - Start) * 1000.;
 			}
@@ -4651,7 +4658,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				const TCHAR* Failure = CheckSelectiveCropView(*InOutFamily, *View, InCameraInfo, FullRect);
 				for (const auto& Member : *ActiveSelectiveGroup)
 				{
-					auto Bounds = Failure ? FSelectiveMaskBounds{ {}, Failure } : ProjectSelectivePass(Member.PassIndex, *View, FullRect);
+					auto Bounds = Failure ? FSelectiveMaskBounds{ {}, Failure } : ProjectSelectivePass(Member.PassIndex, *View, FullRect, bWhiteClearOnly);
 					PendingSharedBounds.Add({ MoveTemp(Bounds), FullRect });
 				}
 				return;
@@ -4667,10 +4674,10 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				PendingReadbackBounds.Failure = Failure;
 				return;
 			}
-			PendingReadbackBounds = ProjectSelectivePass(CurrentPassIndex, *View, FullRect);
+			PendingReadbackBounds = ProjectSelectivePass(CurrentPassIndex, *View, FullRect, bWhiteClearOnly);
 			if (ActiveSelectiveGroup && (*ActiveSelectiveGroup)[0].Bounds.IsSet() && SamplingParams.SpatialSampleCount == 1)
 			{
-				ApplySharedSelectiveDraw(*View, InInitData.TimeData, FullRect);
+				ApplySharedSelectiveDraw(*View, InInitData.TimeData, FullRect, bWhiteClearOnly);
 			}
 		}
 
@@ -4990,6 +4997,16 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 #endif
 		}
 
+		static FIntPoint GetDirectReadbackContentSize(const UE::MovieGraph::DefaultRenderer::FCameraInfo& Camera, FIntPoint FullSize)
+		{
+			if (!Camera.ViewInfo.bConstrainAspectRatio) { return FullSize; }
+			const float OutputAspect = FullSize.X / static_cast<float>(FullSize.Y);
+			const float Aspect = Camera.bAllowCameraAspectRatio ? Camera.ViewInfo.AspectRatio : OutputAspect;
+			return Aspect > OutputAspect
+				? FIntPoint(FullSize.X, FMath::RoundToInt(static_cast<double>(FullSize.X) / Aspect))
+				: FIntPoint(FMath::RoundToInt(Aspect * FullSize.Y), FullSize.Y);
+		}
+
 		static void DrawDirectReadbackLetterbox(
 			const UE::MovieGraph::FMovieGraphSampleState& Sample,
 			const UE::MovieGraph::DefaultRenderer::FCameraInfo& Camera,
@@ -5004,11 +5021,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// view rectangle is in full output coordinates, even with tiling.
 			const FIntPoint FullSize = Sample.AccumulatorResolution;
 			const FIntPoint TileSize = Sample.BackbufferResolution;
-			const float OutputAspect = FullSize.X / static_cast<float>(FullSize.Y);
-			const float Aspect = Camera.bAllowCameraAspectRatio ? Camera.ViewInfo.AspectRatio : OutputAspect;
-			const FIntPoint ConstrainedSize = Aspect > OutputAspect
-				? FIntPoint(FullSize.X, FMath::RoundToInt(static_cast<double>(FullSize.X) / Aspect))
-				: FIntPoint(FMath::RoundToInt(Aspect * FullSize.Y), FullSize.Y);
+			const FIntPoint ConstrainedSize = GetDirectReadbackContentSize(Camera, FullSize);
 			const FIntPoint Min = (FullSize - ConstrainedSize) / 2 - Sample.OverlappedOffset;
 			const FIntPoint Max = Min + ConstrainedSize;
 			const int32 Left = FMath::Clamp(Min.X, 0, TileSize.X);
@@ -5096,22 +5109,27 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			return MayDistortHitProxies(Family, View, Camera.ViewActor) ? TEXT("lensDistortion") : nullptr;
 		}
 
-		FSelectiveMaskBounds ProjectSelectivePass(const int32 PassIndex, const FSceneView& View, const FIntRect& FullRect) const
+		FSelectiveMaskBounds ProjectSelectivePass(const int32 PassIndex, const FSceneView& View, const FIntRect& FullRect, bool bWhiteClearOnly) const
 		{
 			const auto& Selective = PassPlan->SelectivePasses[PassIndex - 2];
-			return Selective.BitmapMasks.Num() == 1
+			auto Bounds = Selective.BitmapMasks.Num() == 1
 				? GetSelectiveReadbackBounds(View, FullRect, Selective)
 				: FSelectiveMaskBounds{ {}, TEXT("sharedBitmaps") };
+			Bounds.bWhiteClearOnly = bWhiteClearOnly;
+			return Bounds;
 		}
 
-		bool HasSelectedClearColor(const FCustomMaskPassPlan::FSelectivePassPlan& Selective, const FCustomMaskHitProxyLookup& Cache) const
+		bool HasSelectedClearColor(const FCustomMaskPassPlan::FSelectivePassPlan& Selective, const FCustomMaskHitProxyLookup& Cache,
+			bool bWhiteClearOnly = false) const
 		{
 			// Use the same membership as bitmap extraction. An attribute-enabled
 			// preset may still use only base stencil IDs in this particular view.
 			const uint8* Table = Cache.Membership ? Cache.Membership->ChannelBits[Selective.MaskIndex].GetData()
 				: (*CompiledMasks)[Selective.MaskIndex].StencilChannelBits;
+			// RGB zero is also a valid HitProxy ID. Without a black border its
+			// geometry is already covered by the selected component bounds.
 			return Table[Cache.Resolve(HitProxyColorToIndex(FColor::White))] != 0 ||
-				Table[Cache.Resolve(HitProxyColorToIndex(FColor::Black))] != 0;
+				(!bWhiteClearOnly && Table[Cache.Resolve(HitProxyColorToIndex(FColor::Black))] != 0);
 		}
 
 		bool ShouldPlanSelectiveSharing(const FMovieGraphTimeStepData& Time) const
@@ -5121,18 +5139,18 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 
 		// At the first sample choose one accumulator for the shutter. A later
 		// projection failure feeds it independent full pixels, including all past weights.
-		bool SupportsRegionCoverage(int32 Pass, const FMovieGraphTimeStepData& Time) const
+		bool SupportsRegionCoverage(int32 Pass, const FMovieGraphTimeStepData& Time, const FSelectiveMaskBounds& Bounds) const
 		{
 			return !bReferenceDraws && bAllowViewTargetReuse && !Time.bDiscardOutput &&
 				Time.TemporalSampleCount <= 256 && PassPlan->SelectivePasses[Pass-2].BitmapMasks.Num() == 1 &&
-				!HasSelectedClearColor(PassPlan->SelectivePasses[Pass-2], *HitProxyCache->Cache);
+				!HasSelectedClearColor(PassPlan->SelectivePasses[Pass-2], *HitProxyCache->Cache, Bounds.bWhiteClearOnly);
 		}
 
 		bool CanShareCoverage(int32 Pass, const FMovieGraphTimeStepData& Time, const FSelectiveMaskBounds& Shape) const
 		{
 			// A genuinely unsupported first sample may own a dense accumulator.
 			// Never split its history across two accumulator representations.
-			return (Shape.Rect.IsSet() || Shape.bProvenEmpty) && (Time.TemporalSampleIndex == 0 || ActiveCoverage.Contains(Pass)) && SupportsRegionCoverage(Pass, Time);
+			return (Shape.Rect.IsSet() || Shape.bProvenEmpty) && (Time.TemporalSampleIndex == 0 || ActiveCoverage.Contains(Pass)) && SupportsRegionCoverage(Pass, Time, Shape);
 		}
 
 		bool Conflicts(const FSelectiveMaskBounds& A, const FSelectiveMaskBounds& B) const
@@ -5200,7 +5218,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			EquivalentRevision = HitProxyCache->TargetRevision;
 		}
 
-		void PlanSelectiveSharing(const FSceneView& View, const FMovieGraphTimeStepData& Time, const FIntRect& FullRect) const
+		void PlanSelectiveSharing(const FSceneView& View, const FMovieGraphTimeStepData& Time, const FIntRect& FullRect, bool bWhiteClearOnly) const
 		{
 			// Exact groups are already profitable and can include unsupported meshes.
 			TSet<int32> Equivalent;
@@ -5215,7 +5233,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				if (PassIndex < 2 || Equivalent.Contains(PassIndex)) { continue; }
 				if (Time.TemporalSampleIndex > 0 && !ActiveCoverage.Contains(PassIndex)) { continue; }
 				auto& Shape = PlanShapes[PassIndex-2];
-				Shape = ProjectSelectivePass(PassIndex, View, FullRect);
+				Shape = ProjectSelectivePass(PassIndex, View, FullRect, bWhiteClearOnly);
 				if (CanShareCoverage(PassIndex, Time, Shape))
 				{
 					// An engaged zero-area rectangle distinguishes an offscreen
@@ -5265,12 +5283,12 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			SelectiveShareCandidates.Sort([](const auto& A, const auto& B) { return A[0].PassIndex < B[0].PassIndex; });
 		}
 
-		void ApplySharedSelectiveDraw(FSceneView& View, const FMovieGraphTimeStepData& Time, const FIntRect& FullRect) const
+		void ApplySharedSelectiveDraw(FSceneView& View, const FMovieGraphTimeStepData& Time, const FIntRect& FullRect, bool bWhiteClearOnly) const
 		{
 			for (const FSelectiveMaskCandidate& Member : *ActiveSelectiveGroup)
 			{
 				const FSelectiveMaskBounds Bounds = Member.PassIndex == CurrentPassIndex
-					? PendingReadbackBounds : ProjectSelectivePass(Member.PassIndex, View, FullRect);
+					? PendingReadbackBounds : ProjectSelectivePass(Member.PassIndex, View, FullRect, bWhiteClearOnly);
 				if (!CanShareCoverage(Member.PassIndex, Time, Bounds) || PendingSharedBounds.ContainsByPredicate([&](const auto& Other)
 					{ return Conflicts(Other.ProjectedBounds, Bounds); }))
 				{
@@ -5348,7 +5366,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				{
 					History.Failure = CurrentBounds.Failure;
 				}
-				else if (HasSelectedClearColor(Selective, *Args.CacheData))
+				else if (HasSelectedClearColor(Selective, *Args.CacheData, CurrentBounds.bWhiteClearOnly))
 				{
 					// Clear colors can occur outside every projected object.
 					History.Failure = TEXT("targetClearColor");

@@ -14,20 +14,15 @@ enum class EMovieGraphResizeFilter : uint8;
 namespace UE::MovieGraph::DefaultRenderer { struct FCameraInfo; }
 namespace UE::MovieGraph { struct FMovieGraphSampleState; }
 class UMovieGraphDefaultRenderer;
+class UMovieGraphPipeline;
 
 namespace UE::MoviePipelineExtensions::Private
 {
-	/** The calibration extension publishes its per-camera LUT on the render thread. */
-	struct FCustomMaskLensDistortion
-	{
-		void BeginSample();
-		void ObserveForeground(FSceneViewFamily& Family, const FSceneView& View);
-		void FinishForegroundSubmission() const;
-		bool IsApplied(const FSceneViewFamily& Family, const FSceneView& View) const;
-	private:
-		struct FObservation;
-		TSharedPtr<FObservation, ESPMode::ThreadSafe> Observation;
-	};
+	/** Submit lens-enabled masks after this pipeline's scene passes for the same shutter time. Game thread only. */
+	void RenderScenePassesBeforeLensMasks(UMovieGraphPipeline& Pipeline, TFunctionRef<void()> RenderScenePasses);
+
+	/** Game-thread test for the standard lens paths that displace this camera's HitProxy pixels. */
+	bool MayDistortHitProxies(const FSceneViewFamily& Family, const FSceneView& View, const AActor* ViewActor);
 
 	/** Registry snapshot for a single mask pass, taken after its first foreground submission. */
 	struct FCustomMaskHitProxyRegistry
@@ -206,6 +201,8 @@ class MOVIERENDERPIPELINEEXTENSIONS_API
 
 public:
 	UMovieGraphCustomMaskGPUNode();
+	virtual void PostInitProperties() override;
+	virtual void PostDuplicate(EDuplicateMode::Type DuplicateMode) override;
 
 	virtual FEngineShowFlags GetShowFlags() const override;
 	virtual EViewModeIndex GetViewModeIndex() const override;
@@ -236,6 +233,8 @@ public:
 #endif
 
 protected:
+	TWeakObjectPtr<UMovieGraphPipeline> LensPipeline;
+	virtual void RenderImpl(const FMovieGraphTraversalContext& InContext, const FMovieGraphTimeStepData& InTime) override;
 	virtual void SetupImpl(const FMovieGraphRenderPassSetupData& InSetupData) override;
 
 	virtual TUniquePtr<
@@ -268,6 +267,20 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
 	uint8 bOverride_ReadbackSlots : 1;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
+	uint8 bOverride_bDeferredMotionBlur : 1;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = Overrides, meta = (InlineEditConditionToggle))
+	uint8 bOverride_bDeferredDepthOfField : 1;
+
+	/** Filter coverage using the same temporal sample's deferred velocity and shutter. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera Effects", meta = (EditCondition = "bOverride_bDeferredMotionBlur"))
+	bool bDeferredMotionBlur = false;
+
+	/** Filter coverage using the deferred camera's depth, focus and aperture. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera Effects", meta = (EditCondition = "bOverride_bDeferredDepthOfField"))
+	bool bDeferredDepthOfField = false;
 
 	/**
 	 * Each item produces one RGBA render pass. Alpha combines the visible

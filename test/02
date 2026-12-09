@@ -3713,9 +3713,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			// The first foreground submission provides the HitProxy snapshot
 			// used to plan the selective views. Subsequent samples reuse the plan.
 			SelectiveShareCandidates.Reset();
-			LensDistortion.BeginSample();
 			RenderPass(0);
-			LensDistortion.FinishForegroundSubmission();
 			if (!bSelectiveReadbackFailed)
 			{
 				EnsurePassPlan();
@@ -4373,11 +4371,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 				return;
 			}
 			const FIntRect FullRect(FIntPoint::ZeroValue, RenderTargetSize);
-			if (CurrentPassIndex == 0 && (PassPlan ? PassPlan->NumSelectivePasses > 0 :
-				CompiledMasks->ContainsByPredicate([](const FCompiledCustomMask& Mask) { return Mask.bUseSelectivePass; })))
-			{
-				LensDistortion.ObserveForeground(*InOutFamily, *View);
-			}
 			if (CurrentPassIndex == 1 && InInitData.TimeData.TemporalSampleIndex == 0)
 			{
 				// A full reference pays for itself only if several small views
@@ -4881,7 +4874,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 			{
 				return TEXT("renderMode");
 			}
-			return LensDistortion.IsApplied(Family, View) ? TEXT("lensDistortion") : nullptr;
+			return MayDistortHitProxies(Family, View, Camera.ViewActor) ? TEXT("lensDistortion") : nullptr;
 		}
 
 		FSelectiveMaskBounds ProjectSelectivePass(const int32 PassIndex, const FSceneView& View, const FIntRect& FullRect) const
@@ -5636,7 +5629,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMask
 		mutable bool bVideoMemoryAdapterQueried = false;
 #endif
 		int32 CurrentPassIndex = 0;
-		mutable FCustomMaskLensDistortion LensDistortion;
 		mutable TSharedPtr<const FCustomMaskPassPlan> PassPlan;
 		TSharedPtr<FCustomMaskAccumulationArgs::FMaskCombinationState,
 			ESPMode::ThreadSafe> Combination;

@@ -40,7 +40,118 @@ void SectionPS(float4 Position : SV_Position)
 #elif COMPUTESHADER
 #include "/Engine/Public/Platform.ush"
 
-#if defined(CUSTOM_MASK_SECTION_RANKS)
+#if defined(CUSTOM_MASK_LENS_GUIDE)
+#define WITH_DYNAMIC_COC_OFFSET 1
+#include "/Engine/Private/DiaphragmDOF/DOFCommon.ush"
+#include "/Engine/Private/VelocityCommon.ush"
+#include "/Engine/Private/LensDistortion.ush"
+
+int2 GuideSize;
+int4 DepthRect;
+float4 Shutter;
+float4x4 CameraMotionOverride;
+Texture2D LensDepth;
+Texture2D LensVelocity;
+uint UseLensLUT;
+Texture2D<float2> LensUndistort;
+Texture2D<float2> LensDistort;
+SamplerState LensSampler;
+RWTexture2D<uint2> OutGuide;
+RWTexture2D<float4> OutTiles;
+groupshared float4 TileLens[256];
+
+float2 CameraVelocity(float2 Screen, float Z, float4x4 Transform)
+{
+	float4 Prev = mul(float4(Screen, Z, 1), Transform);
+	return AdjustClipToPrevClipForProjectionType(Screen - Prev.xy / max(Prev.w, 1.e-6), Z);
+}
+
+[numthreads(16,16,1)]
+void LensGuideCS(uint2 Pixel : SV_DispatchThreadID, uint2 Tile : SV_GroupID, uint Lane : SV_GroupIndex)
+{
+	float2 OutputUV = (float2(min(int2(Pixel), GuideSize-1)) + .5) / GuideSize;
+	float2 UV = OutputUV;
+	if (UseLensLUT) UV = clamp(ApplyLensDistortionOnViewportUV(LensUndistort,LensSampler,UV),0.,1.-.5/DepthRect.zw);
+	int2 Pos = DepthRect.xy + int2(UV * DepthRect.zw);
+	float Z = LensDepth.Load(int3(Pos,0)).r;
+	float Depth = max(.001, ConvertFromDeviceZ(Z));
+	float Coc = SceneDepthToCocRadius(Depth);
+	float2 Screen = UV * float2(2,-2) + float2(-1,1);
+	float2 Camera = CameraVelocity(Screen, Z, View.ClipToPrevClip);
+	float4 Encoded = LensVelocity.Load(int3(Pos,0));
+	float2 V = Encoded.x > 0 ? DecodeVelocityFromTexture(Encoded).xy : Camera;
+	if (Shutter.z == 0 || Shutter.w != 0) V -= Camera;
+	if (Shutter.w != 0) V += CameraVelocity(Screen, Z, CameraMotionOverride);
+	V *= float2(GuideSize.x, -GuideSize.y) * Shutter.x;
+	if (UseLensLUT)
+	{
+		float2 A=ApplyLensDistortionOnViewportUV(LensDistort,LensSampler,UV);
+		float2 B=ApplyLensDistortionOnViewportUV(LensDistort,LensSampler,UV+V/GuideSize);
+		V=(B-A)*GuideSize;
+	}
+	V *= min(1., Shutter.y * GuideSize.x / max(length(V), 1.e-6));
+	if (!all(isfinite(V))) V = 0;
+	uint LogDepth = uint(clamp(log2(1.+Depth) * 512., 0., 16383.));
+	if (all(int2(Pixel) < GuideSize))
+		OutGuide[Pixel] = uint2(f32tof16(V.x) | (f32tof16(V.y)<<16), f32tof16(Coc) | (LogDepth<<16));
+	TileLens[Lane] = float4(V, min(Coc,0.), max(Coc,0.));
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint Step=128; Step>0; Step>>=1)
+	{
+		if (Lane < Step)
+		{
+			float4 A=TileLens[Lane], B=TileLens[Lane+Step];
+			TileLens[Lane]=float4(dot(A.xy,A.xy)>=dot(B.xy,B.xy) ? A.xy:B.xy, min(A.z,B.z), max(A.w,B.w));
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (Lane == 0) OutTiles[Tile] = TileLens[0];
+}
+#elif defined(CUSTOM_MASK_LENS_DILATE)
+int2 TileSize;
+float LensSqueeze;
+Texture2D<float4> SourceTiles;
+RWTexture2D<uint> DilatedTiles;
+
+[numthreads(8,8,1)]
+void LensDilateCS(uint2 Tile : SV_DispatchThreadID)
+{
+	if (any(int2(Tile)>=TileSize)) return;
+	float4 V=SourceTiles[Tile];
+	float Speed=length(V.xy);
+	uint Motion=(f32tof16(Speed)<<16) | uint(saturate(atan2(V.y,V.x)*.159154943+.5)*65535.);
+	float Near=-V.z;
+	int2 Reach=int2(ceil(max(abs(V.xy),float2(Near/LensSqueeze,Near))/16.));
+	int2 Lo=max(0,int2(Tile)-Reach), Hi=min(TileSize-1,int2(Tile)+Reach);
+	for (int Y=Lo.y;Y<=Hi.y;++Y) for (int X=Lo.x;X<=Hi.x;++X)
+	{
+		float2 Gap=max(0.,(abs(int2(X,Y)-int2(Tile))-1)*16.);
+		if (Speed>.25 && all(Gap<=abs(V.xy))) InterlockedMax(DilatedTiles[int2(X*2,Y)], Motion);
+		if (Near>.25 && length(Gap*float2(LensSqueeze,1))<=Near) InterlockedMax(DilatedTiles[int2(X*2+1,Y)], f32tof16(Near));
+	}
+}
+#elif defined(CUSTOM_MASK_LENS_UNIFORM)
+int2 RegionSize;
+Texture2D<uint> CoverageInput;
+RWTexture2D<uint2> UniformTiles;
+groupshared uint AnyBits;
+groupshared uint AllBits;
+[numthreads(16,16,1)]
+void LensUniformCS(uint2 P:SV_DispatchThreadID,uint2 Tile:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+	if (Lane==0) { AnyBits=0u; AllBits=~0u; }
+	GroupMemoryBarrierWithGroupSync();
+	uint V=CoverageInput[min(int2(P),RegionSize-1)];
+	#if FEATURE_LEVEL >= FEATURE_LEVEL_SM6 || PLATFORM_SUPPORTS_SM6_0_WAVE_OPERATIONS
+	uint A=WaveActiveBitAnd(V), B=WaveActiveBitOr(V);
+	if(WaveIsFirstLane()) { InterlockedAnd(AllBits,A); InterlockedOr(AnyBits,B); }
+	#else
+	InterlockedAnd(AllBits,V); InterlockedOr(AnyBits,V);
+	#endif
+	GroupMemoryBarrierWithGroupSync();
+	if(Lane==0) UniformTiles[Tile]=uint2(AllBits,AnyBits);
+}
+#elif defined(CUSTOM_MASK_SECTION_RANKS)
 int4 Bounds;
 uint4 Layout;
 uint4 Neighbors;
@@ -125,7 +236,7 @@ void AppendGroupCS(uint2 P : SV_DispatchThreadID)
 }
 
 #else // HitProxy IDs or reduced coverage
-#if !defined(CUSTOM_MASK_REDUCED_COVERAGE)
+#if !defined(CUSTOM_MASK_REDUCED_COVERAGE) && !defined(CUSTOM_MASK_LENS)
 #ifndef BATCH_REGIONS
 #define BATCH_REGIONS 0
 #endif
@@ -424,7 +535,143 @@ uint EncodeMaskSRGBByte(float value)
 	return (bias+scale*((bits>>12)&255))>>16;
 }
 
-#if defined(CUSTOM_MASK_REDUCED_COVERAGE)
+#if defined(CUSTOM_MASK_LENS)
+// Reuse the shipping deferred shader's depth/velocity convolution. DXC strips its
+// unreferenced scene-color entry point and resources from this coverage permutation.
+#define DIM_BLUR_DIRECTIONS 1
+#define DIM_TILE_CLASSIFICATION FILTER_TILE_CLASSIFY_SCATTER_AS_GATHER_1_VELOCITY_FULL_RES
+#include "/Engine/Private/MotionBlur/MotionBlurApply.usf"
+int2 GuideSize;
+int2 TargetSize;
+int2 TargetOrigin;
+int2 RegionSize;
+float4 GuideUV;
+uint4 LaneStages;
+uint LensPass;
+uint GammaLanes;
+float LensSqueeze;
+Texture2D<uint2> LensGuide;
+Texture2D<uint> LensTiles;
+Texture2D<uint> CoverageInput;
+Texture2D<uint2> CoverageTiles;
+RWTexture2D<uint> CoverageOutput;
+
+int2 GuidePixel(float2 P)
+{
+	return clamp(int2(((P+TargetOrigin+.5)/TargetSize*GuideUV.xy+GuideUV.zw)*GuideSize),0,GuideSize-1);
+}
+float4 OpticalData(uint2 V)
+{
+	return float4(f16tof32(V.x&65535u), f16tof32(V.x>>16), f16tof32(V.y&65535u), (V.y>>16)&16383u);
+}
+float4 DecodeCoverage(uint V)
+{
+	uint4 B=(V>>uint4(0,8,16,24))&255u;
+	float4 A=B/255.;
+	[unroll] for(uint C=0;C<4;++C) if (GammaLanes & (1u<<C)) A[C]=MaskByteToLinear[B[C]];
+	return A;
+}
+Texture2D<uint> LateA;
+Texture2D<uint> LateB;
+uint ComposeFlags;
+[numthreads(8,8,1)]
+void LensComposeCS(uint2 P:SV_DispatchThreadID)
+{
+	if(any(int2(P)>=RegionSize)) return;
+	uint Original=CoverageInput[P], A=(ComposeFlags&1u)?LateA[P]:0u, B=(ComposeFlags&2u)?LateB[P]:0u;
+	if(!(A|B)) { CoverageOutput[P]=Original; return; }
+	float4 Late=DecodeCoverage(A)+DecodeCoverage(B);
+	float4 Sum=saturate(DecodeCoverage(Original)+((ComposeFlags&4u)?-Late:Late));
+	uint Packed=0;
+	[unroll] for(uint C=0;C<4;++C)
+		Packed|=((GammaLanes&(1u<<C))?EncodeMaskSRGBByte(Sum[C]):uint(floor(Sum[C]*255.+.5)))<<(8*C);
+	CoverageOutput[P]=Packed;
+}
+float4 ReadOpticalTap(int2 P)
+{
+	P=clamp(P,0,RegionSize-1);
+	return DecodeCoverage(CoverageInput[P]);
+}
+float4 BilinearOpticalTap(float2 P)
+{
+	int2 Q=int2(floor(P)); float2 F=frac(P);
+	return lerp(lerp(ReadOpticalTap(Q),ReadOpticalTap(Q+int2(1,0)),F.x),
+	            lerp(ReadOpticalTap(Q+int2(0,1)),ReadOpticalTap(Q+1),F.x),F.y);
+}
+
+[numthreads(8,8,1)]
+void LensFilterCS(uint2 Pixel:SV_DispatchThreadID)
+{
+	if(any(int2(Pixel)>=RegionSize)) return;
+	int2 P=int2(Pixel), G=GuidePixel(P), Tile=G/16;
+	uint Center=CoverageInput[P];
+	uint2 Raw=LensGuide[G];
+	float4 Mid=OpticalData(Raw);
+	uint Packed=LensTiles[int2(Tile.x*2,Tile.y)];
+	float Speed=f16tof32(Packed>>16), Angle=((Packed&65535u)/65535.-.5)*6.283185307;
+	float2 Dominant=Speed*float2(cos(Angle),sin(Angle));
+	float Near=f16tof32(LensTiles[int2(Tile.x*2+1,Tile.y)]);
+	float2 ToTarget=TargetSize/(GuideSize*GuideUV.xy);
+	float Radius=LensPass==1 ? max(abs(Mid.z),Near)*max(ToTarget.x/LensSqueeze,ToTarget.y) : Speed*max(ToTarget.x,ToTarget.y);
+	if (Radius < .35 || all(LaneStages==1)) { CoverageOutput[P]=Center; return; }
+	int Reach=int(ceil(Radius))+1;
+	int2 Lo=max(P-Reach,0)/16, Hi=min(P+Reach,RegionSize-1)/16;
+	bool Uniform=true;
+	for(int Y=Lo.y;Y<=Hi.y && Uniform;++Y) for(int X=Lo.x;X<=Hi.x;++X)
+	{
+		if(any(CoverageTiles[int2(X,Y)]!=Center)) { Uniform=false; break; }
+	}
+	if(Uniform) { CoverageOutput[P]=Center; return; }
+	// Each shutter/aperture sample transports continuous coverage. A closer moving or
+	// defocused surface can reach a pixel whose own motion or circle of confusion is zero.
+	const uint Count=uint(clamp(ceil(Radius*2.),LensPass==1?12.:4.,LensPass==1?32.:24.));
+	float4 Sum=0;
+	float4 CenterEarly=DecodeCoverage(Center);
+	for(uint I=0;I<Count;++I)
+	{
+		float T=(I+.5)/Count;
+		if(LensPass==2)
+		{
+			float Offset=T*2.-1.;
+			float2 Q=P-Offset*Dominant*ToTarget;
+			float4 Tap=OpticalData(LensGuide[GuidePixel(Q)]);
+			float Weight=ComputeCenterOrSampleWeight(exp2(Mid.w/512.),length(Mid.xy),0,
+				exp2(Tap.w/512.),length(Tap.xy),0,abs(Offset)*Count*.5,0,Count*.5/max(Speed,.001),SOFT_Z_EXTENT);
+			Sum+=lerp(CenterEarly,BilinearOpticalTap(Q),Weight);
+			continue;
+		}
+		float S,C; sincos(float(I)*2.39996323,S,C);
+		float2 Disk=sqrt(T)*float2(C/LensSqueeze,S)*ToTarget;
+		float2 Q=P-Disk*Mid.z;
+		float2 Front=P+Disk*Near;
+		float4 Candidate=OpticalData(LensGuide[GuidePixel(Front)]);
+		bool Reaches=Near>.35 && Candidate.z<0. && abs(Candidate.z+Near)<=max(.75,Near*.15);
+		if (Reaches && Candidate.w <= Mid.w+3.) Q=Front;
+		else if (Mid.z>0)
+		{
+			// A nearer, still defocused background surface can scatter into sky.
+			// Reproject using that surface's circle to reject an in-focus occluder.
+			float4 Source=OpticalData(LensGuide[GuidePixel(Q)]);
+			if (Source.w+3. < Mid.w)
+			{
+				float2 Projected=P-Disk*Source.z;
+				float4 Hit=OpticalData(LensGuide[GuidePixel(Projected)]);
+				Q=abs(Hit.z-Source.z)<max(.5,abs(Source.z)*.1) ? Projected : P;
+			}
+		}
+		Sum+=BilinearOpticalTap(Q);
+	}
+	float4 Result=saturate(Sum/Count);
+	uint Out=0;
+	[unroll] for(uint C=0;C<4;++C)
+	{
+		uint Byte=(GammaLanes & (1u<<C)) ? EncodeMaskSRGBByte(Result[C]) : uint(floor(Result[C]*255.+.5));
+		if(LaneStages[C]==1) Byte=(Center>>(C*8))&255u;
+		Out|=Byte<<(C*8);
+	}
+	CoverageOutput[P]=Out;
+}
+#elif defined(CUSTOM_MASK_REDUCED_COVERAGE)
 int2 SourceSize;
 Texture2D<uint> SelectionIds;
 StructuredBuffer<uint4> SectionData;
@@ -513,7 +760,7 @@ StructuredBuffer<float4> Samples;
 StructuredBuffer<int4> ChannelFields;
 RWTexture2D<uint> Reduced;
 
-float SampleField(int Field, uint T, int2 Q, float4 Weights)
+float SampleField(int Field, int StageField, uint T, int2 Q, float4 Weights)
 {
 	if (Field < 0) return 0;
 	int2 Prev = max(Q-1, 0);
@@ -522,6 +769,14 @@ float SampleField(int Field, uint T, int2 Q, float4 Weights)
 	uint2 X = uint2(Prev.x,Q.x);
 	uint2 A = uint2(Fields[Offset+Prev.y*Stride+X.x/32], Fields[Offset+Prev.y*Stride+X.y/32]);
 	uint2 B = uint2(Fields[Offset+Q.y*Stride+X.x/32], Fields[Offset+Q.y*Stride+X.y/32]);
+#if CUSTOM_MASK_STAGE_MEMBERSHIP
+	if (StageField>=0)
+	{
+		uint Base=(T*ResolveLayout.y+StageField)*ResolveLayout.x;
+		A &= uint2(Fields[Base+Prev.y*Stride+X.x/32],Fields[Base+Prev.y*Stride+X.y/32]);
+		B &= uint2(Fields[Base+Q.y*Stride+X.x/32],Fields[Base+Q.y*Stride+X.y/32]);
+	}
+#endif
 	return dot(float4((A>>(X%32))&1, (B>>(X%32))&1), Weights);
 }
 
@@ -545,7 +800,7 @@ float ChannelCoverage(uint C, int2 Q, float4 Weights)
 	if (C>=ResolveLayout.w) return 0;
 	if (UniformField[C]!=2) return float(UniformField[C]);
 	int4 F=ChannelFields[C];
-	uint Byte=uint(floor(saturate(SampleField(F.x,0,Q,Weights))*255.0+.5));
+	uint Byte=uint(floor(saturate(SampleField(F.x,F.y,0,Q,Weights))*255.0+.5));
 	return FilterInLinearSpace && F.w!=0 ? MaskByteToLinear[Byte] : Byte*(1./255.);
 }
 float4 SampleCoverage(int2 P)
@@ -574,15 +829,28 @@ void ResolveChannelsCS(uint2 Group : SV_GroupID, uint2 Local : SV_GroupThreadID,
 	if (Lane<4)
 	{
 		UniformField[Lane]=0;
-		if (Lane<ResolveLayout.w)
+		if (Lane<ResolveLayout.w
+#if CUSTOM_MASK_STAGE_MEMBERSHIP
+		    && ChannelFields[Lane].x>=0
+#endif
+		)
 		{
 			int2 End = min(Begin + 7, TargetSize - 1);
 			int4 LastX = FilterSpans[End.x], LastY = FilterSpans[TargetSize.x + End.y];
 			int2 Lo = int2(FilterSpans[Begin.x].x, FilterSpans[TargetSize.x + Begin.y].x);
 			int2 Hi = int2(LastX.x + LastX.y - 1, LastY.x + LastY.y - 1);
 			// Jitter reconstruction can use one native neighbor on either side of a filter tap.
-			UniformField[Lane] = UniformValue(ChannelFields[Lane].x, clamp(Lo, 0, FullSourceSize-1) - TileOrigin - 1,
-				clamp(Hi, 0, FullSourceSize-1) - TileOrigin + 1);
+			Lo=clamp(Lo,0,FullSourceSize-1)-TileOrigin-1;
+			Hi=clamp(Hi,0,FullSourceSize-1)-TileOrigin+1;
+			uint Value=UniformValue(ChannelFields[Lane].x,Lo,Hi);
+#if CUSTOM_MASK_STAGE_MEMBERSHIP
+			if(Value && ChannelFields[Lane].y>=0)
+			{
+				uint Stage=UniformValue(ChannelFields[Lane].y,Lo,Hi);
+				Value=Stage==0 ? 0u : max(Value,Stage);
+			}
+#endif
+			UniformField[Lane]=Value;
 		}
 	}
 	GroupMemoryBarrierWithGroupSync();

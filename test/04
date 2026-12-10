@@ -114,11 +114,23 @@ namespace UE::MovieGraph::MaskGPU
 		int32 PackedStride() const { return FMath::DivideAndRoundUp(Rect.Width(), Bits ? int32(32 / Bits) : 8); }
 	};
 
+	static constexpr int32 MaxProxyPacketWidth = 4096;
+
 	static FIntPoint GetProxyPacketExtent(int64 Words)
 	{
-		const int32 Width = int32(FMath::Min<int64>(Words, 4096));
+		const int32 Width = int32(FMath::Min<int64>(Words, MaxProxyPacketWidth));
 		if (Width < 1 || Words > int64(Width) * GMaxTextureDimensions) { return FIntPoint::ZeroValue; }
 		return FIntPoint(Width, int32((Words + Width - 1) / Width));
+	}
+
+	// Same row pitch, allocation alignment and overflow-flag allowance as the packet.
+	// The estimate remains meaningful when the dense layout exceeds the texture height.
+	static uint64 SectionPacketBytes(int64 Words)
+	{
+		const uint64 Width = FMath::Min<int64>(Words, MaxProxyPacketWidth);
+		if (!Width) { return 0; }
+		const uint64 Rows = FMath::DivideAndRoundUp(uint64(Words), Width);
+		return Align(Align(Width * 4, uint64(256)) * Rows, uint64(65536)) + 65536;
 	}
 
 	struct FSectionOverflow
@@ -167,8 +179,12 @@ namespace UE::MovieGraph::MaskGPU
 		bool bReadsOpaqueDepth = false;
 		int32 BaseBits = 16;
 		uint64 AvailableBytes = 0;
+		uint64 QueueAvailableBytes = 0;
+		uint64 AfterHistoryAndTransferBytes = 0;
+		int64 AdapterHeadroom = -1;
 		uint64 PacketBytes = 0;
 		uint64 DenseBytes = 0;
+		bool bDenseExtentFits = true;
 		FUintVector2 HashLayout{0, 0};
 		TSharedPtr<FSectionOverflow> Overflow;
 		TSharedPtr<FSectionViewMapping> Mapping;
@@ -177,6 +193,9 @@ namespace UE::MovieGraph::MaskGPU
 		UE::Tasks::FTaskEvent Submitted{UE_SOURCE_LOCATION};
 		const TCHAR* Failure = TEXT("viewSkipped");
 		int32 Draws = 0;
+		int64 BaseWords() const { return int64(FMath::DivideAndRoundUp(ViewRect.Width(), 32 / BaseBits)) * ViewRect.Height(); }
+		// Each of the two minimum sparse slots holds one key and eight depths.
+		int64 MinimumSparseWords() const { return BaseWords() + 2 * 9; }
 		void PostRenderView_RenderThread(FRDGBuilder& Graph, FSceneView& View) override;
 	};
 
@@ -535,22 +554,19 @@ namespace UE::MovieGraph::MaskGPU
 				if (A.Rect.Intersect(B.Rect)) { A.bDepth = B.bDepth = true; }
 			}
 		}
-		const int64 BaseWords = int64(FMath::DivideAndRoundUp(Capture.ViewRect.Width(), 32 / Capture.BaseBits)) * Capture.ViewRect.Height();
+		const int64 BaseWords = Capture.BaseWords();
 		const auto PlaneWords = [](const FSectionPlane& P) { return int64(P.PackedStride()) * P.Rect.Height(); };
-		const auto CaptureBytes = [](int64 Words)
-		{
-			const FIntPoint Size = GetProxyPacketExtent(Words);
-			return Size.X ? Align(Align(uint64(Size.X) * 4, uint64(256)) * Size.Y, uint64(65536)) + uint64(65536) : MAX_uint64;
-		};
 		int64 Words = BaseWords;
 		for (auto& Plane : Capture.Planes)
 		{
 			Plane.Bits = Plane.bDepth ? 32 : 1;
 			Words += PlaneWords(Plane);
 		}
-		Capture.DenseBytes = CaptureBytes(Words);
-		if (Capture.DenseBytes > Capture.AvailableBytes)
+		Capture.DenseBytes = SectionPacketBytes(Words);
+		Capture.bDenseExtentFits = GetProxyPacketExtent(Words).X != 0;
+		if (!Capture.bDenseExtentFits || Capture.DenseBytes > Capture.AvailableBytes)
 		{
+			if (!GetProxyPacketExtent(Capture.MinimumSparseWords()).X) { Capture.Failure = TEXT("sectionTextureExtent"); return; }
 			// Bounds, especially those of unbounded WPO, can be far larger than the
 			// covered surface. Cache only actual (section,pixel) depths in this case.
 			// Full device Z and a unique key are retained; a collision cannot alias IDs.
@@ -570,7 +586,8 @@ namespace UE::MovieGraph::MaskGPU
 			while (Slots < Upper)
 			{
 				const uint32 Mid = Slots + (Upper - Slots + 1) / 2;
-				if (CaptureBytes(Words + int64(Mid) * 9) <= Capture.AvailableBytes) { Slots = Mid; }
+				const int64 CandidateWords = Words + int64(Mid) * 9;
+				if (GetProxyPacketExtent(CandidateWords).X && SectionPacketBytes(CandidateWords) <= Capture.AvailableBytes) { Slots = Mid; }
 				else { Upper = Mid - 1; }
 			}
 			if (Slots < 2) { Capture.Failure = TEXT("singleTraversalBudget"); return; }
@@ -598,7 +615,7 @@ namespace UE::MovieGraph::MaskGPU
 			}
 		}
 		Capture.Extent = GetProxyPacketExtent(Words);
-		Capture.PacketBytes = CaptureBytes(Words);
+		Capture.PacketBytes = SectionPacketBytes(Words);
 		if (!Capture.Extent.X) { Capture.Failure = TEXT("sectionTextureExtent"); }
 	}
 #endif
@@ -711,6 +728,10 @@ namespace UE::MovieGraph::MaskGPU
 		TestTrue(TEXT("A smaller budget stores sparse depths in the same view"), !Sparse->Failure && Sparse->HashLayout.Y >= 2 && Sparse->PacketBytes <= Sparse->AvailableBytes);
 		const auto TooSmall = MakeCapture(65536, true, 1);
 		TestTrue(TEXT("Insufficient space fails explicitly"), TooSmall->Failure && FStringView(TooSmall->Failure) == TEXTVIEW("singleTraversalBudget"));
+		// Exceed the old 4096-wide packet's maximum height without allocating a texture.
+		const int64 MaxWords = int64(MaxProxyPacketWidth) * GMaxTextureDimensions;
+		TestTrue(TEXT("Unrepresentable packet still has a finite byte estimate"),
+			!GetProxyPacketExtent(MaxWords + 1).X && SectionPacketBytes(MaxWords + 1) == SectionPacketBytes(MaxWords) + 65536);
 		return true;
 	}
 #endif
@@ -4297,19 +4318,41 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 					Capture->BaseBits = GPU.Encoding->Bits();
 				}
 				Capture->bNeedsSelectiveBlockers = CompiledMasks->ContainsByPredicate([](const FCompiledCustomMask& M) { return M.bIncludeBehindTranslucency && M.bUseSelectivePass; });
-				Capture->AvailableBytes = DirectReadbacks.AvailableCaptureBytes();
 				const uint64 Budget = DirectReadbacks.GetStagingBudget();
-				if (GPU.LastSparseBytes > Capture->AvailableBytes)
+				const uint64 Minimum = UE::MovieGraph::MaskGPU::SectionPacketBytes(Capture->MinimumSparseWords());
+				// A DXGI snapshot from an earlier sample can be stale after readbacks or an idle trim.
+				if (AdapterCaptureHeadroom < Minimum)
 				{
-					const uint64 Needed = FMath::Min(GPU.LastSparseBytes, Budget - FMath::Min(Budget, ReducedHistoryBytes));
-					ReserveReducedHistory(ReducedHistoryBytes + Needed);
-					Capture->AvailableBytes = DirectReadbacks.AvailableCaptureBytes() + Needed;
+					int64 Usage = -1, LocalBudget = -1;
+					QueryVideoMemory(Usage, LocalBudget);
+					if (Usage >= 0 && LocalBudget > 0)
+					{
+						AdapterCaptureHeadroom = uint64(FMath::Max<int64>(0, LocalBudget - Usage));
+					}
 				}
 				// The raster packet stays live while field batches are being reduced.
 				// Leave space for the output prefix, its source and a possible retry.
 				const uint64 TransferSpace = FMath::Min<uint64>(3 * Budget / 16, 4ull << 20);
-				const uint64 Usable = Budget - FMath::Min(Budget, ReducedHistoryBytes + TransferSpace);
-				Capture->AvailableBytes = FMath::Min3(Capture->AvailableBytes, AdapterCaptureHeadroom, Usable);
+				Capture->AfterHistoryAndTransferBytes = Budget - FMath::Min(Budget, ReducedHistoryBytes + TransferSpace);
+				Capture->AdapterHeadroom = AdapterCaptureHeadroom == MAX_uint64 ? -1 : int64(AdapterCaptureHeadroom);
+				const uint64 Limit = FMath::Min(AdapterCaptureHeadroom, Capture->AfterHistoryAndTransferBytes);
+				Capture->QueueAvailableBytes = DirectReadbacks.AvailableCaptureBytes();
+				// The first sparse sample has no prior packet estimate. If copies alone
+				// would prevent even the smallest layout, reclaim their reservations now.
+				// Do not wait on a permanent history, texture-size or adapter limit.
+				uint64 Desired = FMath::Min(GPU.LastSparseBytes, Limit);
+				if (Capture->QueueAvailableBytes < Minimum && Minimum <= Limit && GetProxyPacketExtent(Capture->MinimumSparseWords()).X)
+				{
+					const int64 MaxWords = int64(UE::MovieGraph::MaskGPU::MaxProxyPacketWidth) * GMaxTextureDimensions;
+					const uint64 MaxPacket = UE::MovieGraph::MaskGPU::SectionPacketBytes(MaxWords);
+					Desired = GPU.LastSparseBytes ? FMath::Max(Desired, Minimum) : FMath::Min(Limit, MaxPacket);
+				}
+				if (Capture->QueueAvailableBytes < Desired && Limit >= Minimum)
+				{
+					ReserveReducedHistory(ReducedHistoryBytes + Desired);
+					Capture->QueueAvailableBytes = DirectReadbacks.AvailableCaptureBytes() + Desired;
+				}
+				Capture->AvailableBytes = FMath::Min(Capture->QueueAvailableBytes, Limit);
 				if (!GPU.Overflow) { GPU.Overflow = MakeShared<UE::MovieGraph::MaskGPU::FSectionOverflow>(); }
 				Capture->Overflow = GPU.Overflow;
 				GPU.Sections = Capture;
@@ -5496,8 +5539,15 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			else if (Code == TEXTVIEW("singleTraversalBudget")) { Detail = TEXT("The opaque IDs, minimum visibility storage and active effect buffers do not fit the available mask budget."); }
 			else if (Code == TEXTVIEW("sectionKeyRange") || Code == TEXTVIEW("sectionTextureExtent")) { Detail = TEXT("The section addresses exceed the collector's texture or 32-bit key range."); }
 			Combination->bInvalidReadback.Store(true);
-			const FString Message = FString::Printf(TEXT("One scene traversal could not produce a complete mask: %s (reason=%s, denseBytes=%llu, availableBytes=%llu)."),
+			FString Message = FString::Printf(TEXT("One scene traversal could not produce a complete mask: %s (reason=%s, denseBytes=%llu, availableBytes=%llu)."),
 				Detail, Reason, Capture ? Capture->DenseBytes : 0, Capture ? Capture->AvailableBytes : 0);
+			if (Capture && Code == TEXTVIEW("singleTraversalBudget"))
+			{
+				Message += FString::Printf(TEXT(" stage=%s budgetBytes=%llu queueAvailableBytes=%llu afterHistoryAndTransferBytes=%llu adapterHeadroomBytes=%lld minimumSparseBytes=%llu packetBytes=%llu historyBytes=%llu denseFitsTexture=%d"),
+					Capture->PacketBytes ? TEXT("reduction") : TEXT("layout"), DirectReadbacks.GetStagingBudget(), Capture->QueueAvailableBytes,
+					Capture->AfterHistoryAndTransferBytes, Capture->AdapterHeadroom, UE::MovieGraph::MaskGPU::SectionPacketBytes(Capture->MinimumSparseWords()),
+					Capture->PacketBytes, ReducedHistoryBytes, int32(Capture->bDenseExtentFits));
+			}
 			FailReduction(*Message);
 		}
 

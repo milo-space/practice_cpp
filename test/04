@@ -5766,4 +5766,148 @@ EAntiAliasingMethod
 void UMovieGraphCustomMaskGPUNode::GetFormatResolveArgs(
 	FMovieGraphResolveArgs& OutMergedFormatArgs,
 	const FMovieGraphRenderDataIdentifier&
-		InRenderDataIdent
+		InRenderDataIdentifier) const
+{
+	const FString MetadataPrefix =
+		UE::MoviePipeline::GetMetadataPrefixPath(
+			InRenderDataIdentifier);
+	OutMergedFormatArgs.FilenameArguments.Add(
+		TEXT("mask_name"),
+		InRenderDataIdentifier.SubResourceName);
+	OutMergedFormatArgs.FilenameArguments.Add(
+		TEXT("ss_count"),
+		FString::FromInt(SpatialSampleCount));
+	OutMergedFormatArgs.FileMetadata.Add(
+		FString::Printf(
+			TEXT("%s/maskName"),
+			*MetadataPrefix),
+		InRenderDataIdentifier.SubResourceName);
+	OutMergedFormatArgs.FileMetadata.Add(
+		FString::Printf(
+			TEXT("%s/spatialSampleCount"),
+			*MetadataPrefix),
+		FString::FromInt(SpatialSampleCount));
+}
+
+bool UMovieGraphCustomMaskGPUNode::
+	GetNodeValidationErrors(
+		const FName& InBranchName,
+		const UMovieGraphEvaluatedConfig* InEvaluatedConfig,
+		TArray<FText>& OutValidationErrors) const
+{
+	bool bHasErrors = Super::GetNodeValidationErrors(
+		InBranchName,
+		InEvaluatedConfig,
+		OutValidationErrors);
+
+	const int32 ErrorCount = OutValidationErrors.Num();
+	UE::MoviePipelineExtensions::Private::FCustomMaskLists(*this).Evaluate(OutValidationErrors);
+	bHasErrors |= OutValidationErrors.Num() != ErrorCount;
+
+	return bHasErrors;
+}
+
+void UMovieGraphCustomMaskGPUNode::UpdateTelemetry(
+	FMoviePipelineShotRenderTelemetry* InTelemetry) const
+{
+	if (InTelemetry)
+	{
+		InTelemetry->bUsesObjectID = true;
+	}
+}
+
+#if WITH_EDITOR
+FText UMovieGraphCustomMaskGPUNode::GetNodeTitle(
+	const bool bGetDescriptive) const
+{
+	return NSLOCTEXT(
+		"MovieRenderGraph",
+		"CustomMaskGPUNodeTitle",
+		"CustomMask GPU");
+}
+
+FText UMovieGraphCustomMaskGPUNode::GetKeywords() const
+{
+	return NSLOCTEXT(
+		"MovieRenderGraph",
+		"CustomMaskNodeKeywords",
+		"custom stencil rgb mask channel id material actor component tag");
+}
+
+TArray<TPair<FName, UClass*>>
+	UMovieGraphCustomMaskGPUNode::
+		GetHiddenProperties() const
+{
+	return {
+		{
+			TEXT("RendererSubName"),
+			UMovieGraphRenderPassNode::StaticClass()
+		}
+	};
+}
+#endif
+
+TUniquePtr<
+	UE::MovieGraph::Rendering::FMovieGraphImagePassBase>
+	UMovieGraphCustomMaskGPUNode::CreateInstance() const
+{
+	return MakeUnique<
+		UE::MoviePipelineExtensions::Private::CustomMaskGPU::
+			FMovieGraphCustomMaskGPUPass>();
+}
+
+void UMovieGraphCustomMaskGPUNode::SetupImpl(const FMovieGraphRenderPassSetupData& InSetupData)
+{
+	// MovieGraph calls Setup on the class default object with an evaluated
+	// node per layer. Omit empty layers before the base creates view state,
+	// activates layer modifiers or registers any expected mask outputs.
+	FMovieGraphRenderPassSetupData ActiveSetup;
+	LensPipeline.Reset();
+	ActiveSetup.Renderer = InSetupData.Renderer;
+	for (const FMovieGraphRenderPassLayerData& Layer : InSetupData.Layers)
+	{
+		const auto* Node = Cast<UMovieGraphCustomMaskGPUNode>(Layer.RenderPassNode.Get());
+		if (Node && UE::MoviePipelineExtensions::Private::FCustomMaskLists(*Node).HasNamedMasks())
+		{
+			ActiveSetup.Layers.Add(Layer);
+			if (Node->bDeferredMotionBlur || Node->bDeferredDepthOfField)
+			{
+				LensPipeline = InSetupData.Renderer->GetOwningGraph();
+			}
+		}
+	}
+	Super::SetupImpl(ActiveSetup);
+}
+
+namespace UE::MoviePipelineExtensions::Private
+{
+	struct FLensMaskSubmissions
+	{
+		const UMovieGraphPipeline& Pipeline;
+		TArray<TUniqueFunction<void()>> Masks;
+	};
+
+	static FLensMaskSubmissions* ActiveLensSubmissions = nullptr;
+
+	void RenderScenePassesBeforeLensMasks(UMovieGraphPipeline& Pipeline, TFunctionRef<void()> RenderScenePasses)
+	{
+		check(IsInGameThread());
+		FLensMaskSubmissions Submissions{Pipeline, {}};
+		{
+			TGuardValue<FLensMaskSubmissions*> Scope(ActiveLensSubmissions, &Submissions);
+			RenderScenePasses();
+		}
+		for (auto& RenderMask : Submissions.Masks) { RenderMask(); }
+	}
+}
+
+void UMovieGraphCustomMaskGPUNode::RenderImpl(const FMovieGraphTraversalContext& Context, const FMovieGraphTimeStepData& Time)
+{
+	using UE::MoviePipelineExtensions::Private::ActiveLensSubmissions;
+	if (!Time.bDiscardOutput && ActiveLensSubmissions && LensPipeline.Get() == &ActiveLensSubmissions->Pipeline)
+	{
+		ActiveLensSubmissions->Masks.Add([this, Context, Time] { Super::RenderImpl(Context, Time); });
+		return;
+	}
+	Super::RenderImpl(Context, Time);
+}

@@ -27,7 +27,12 @@
 #include "ShaderCore.h"
 #include "Async/ParallelFor.h"
 #include "CanvasTypes.h"
-#include "Components/PrimitiveComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "StaticMeshResources.h"
+#include "Camera/CameraActor.h"
+#include "LegacyScreenPercentageDriver.h"
+#include "Misc/CommandLine.h"
 #include "Graph/Renderers/MovieGraphDeferredPass.h"
 #include "GameFramework/Actor.h"
 #include "HitProxies.h"
@@ -100,20 +105,6 @@ namespace UE::MovieGraph::MaskGPU
 	// A noncompeting surface needs one visibility bit per pixel. Where two
 	// sections compete for the same output, device Z is compared on the GPU.
 	// The reducer consumes the ranks on the GPU before transferring coverage.
-	struct FSectionPlane
-	{
-		FPrimitiveComponentId Primitive;
-		int32 ProxyId = 0;
-		FIntRect Rect{};
-		TArray<int32> Passes;
-		uint16 Selection = 0;
-		uint32 Offset = 0;
-		uint32 Bits = 1;
-		bool bDepth = false;
-
-		int32 PackedStride() const { return FMath::DivideAndRoundUp(Rect.Width(), Bits ? int32(32 / Bits) : 8); }
-	};
-
 	static constexpr int32 MaxProxyPacketWidth = 4096;
 
 	static FIntPoint GetProxyPacketExtent(int64 Words)
@@ -122,29 +113,6 @@ namespace UE::MovieGraph::MaskGPU
 		if (Width < 1 || Words > int64(Width) * GMaxTextureDimensions) { return FIntPoint::ZeroValue; }
 		return FIntPoint(Width, int32((Words + Width - 1) / Width));
 	}
-
-	// Same row pitch, allocation alignment and overflow-flag allowance as the packet.
-	// The estimate remains meaningful when the dense layout exceeds the texture height.
-	static uint64 SectionPacketBytes(int64 Words)
-	{
-		const uint64 Width = FMath::Min<int64>(Words, MaxProxyPacketWidth);
-		if (!Width) { return 0; }
-		const uint64 Rows = FMath::DivideAndRoundUp(uint64(Words), Width);
-		return Align(Align(Width * 4, uint64(256)) * Rows, uint64(65536)) + 65536;
-	}
-
-	struct FSectionOverflow
-	{
-		// Shared by the low-memory captures of one output frame. Render-thread owned.
-		TRefCountPtr<IPooledRenderTarget> Flag;
-	};
-
-	struct FSectionViewMapping
-	{
-		FVector4f ToViewport{};
-		FIntVector4 Raster{}, Output{};
-		TRefCountPtr<IPooledRenderTarget> Undistort;
-	};
 
 	// Attach to each physical mask view, including a rendered warm-up.
 	// The renderer calls this for the actual view before computing visibility.
@@ -160,6 +128,24 @@ namespace UE::MovieGraph::MaskGPU
 		FString Sample;
 	};
 
+	struct FSectionPlane
+	{
+		FPrimitiveComponentId Primitive;
+		int32 ProxyId = 0;
+		FIntRect Rect{};
+		TArray<int32> Passes;
+		TArray<int32> Aliases;
+		TWeakObjectPtr<const UPrimitiveComponent> Component;
+		uint16 Selection = 0;
+		uint32 Offset = 0;
+		uint32 PackedOffset = 0;
+		uint32 Bits = 1;
+		TArray<int32> Neighbors;
+		bool bDepth = false;
+
+		int32 PackedStride() const { return FMath::DivideAndRoundUp(Rect.Width(), int32(32 / Bits)); }
+	};
+
 	// Constructed for exactly one Background view and never registered globally.
 	class FSectionCapture final : public ISceneViewExtension
 	{
@@ -172,108 +158,115 @@ namespace UE::MovieGraph::MaskGPU
 			}
 		}
 		FIntRect ViewRect{};
-		FIntRect ContentRect{};
 		FIntPoint Extent{};
+		FIntPoint DepthExtent{};
 		TArray<FSectionPlane> Planes;
-		bool bNeedsSelectiveBlockers = true;
-		bool bReadsOpaqueDepth = false;
-		int32 BaseBits = 16;
-		uint64 AvailableBytes = 0;
-		uint64 QueueAvailableBytes = 0;
-		uint64 AfterHistoryAndTransferBytes = 0;
-		int64 AdapterHeadroom = -1;
-		uint64 PacketBytes = 0;
-		uint64 DenseBytes = 0;
-		bool bDenseExtentFits = true;
-		FUintVector2 HashLayout{0, 0};
-		TSharedPtr<FSectionOverflow> Overflow;
-		TSharedPtr<FSectionViewMapping> Mapping;
-		TSet<FPrimitiveComponentId> DrawnOpaque;
+		TSharedPtr<const TSet<FPrimitiveComponentId>> OpaquePrimitives;
+		TFunction<uint16(int32)> ResolveSelection;
 		TRefCountPtr<IPooledRenderTarget> Packet;
 		UE::Tasks::FTaskEvent Submitted{UE_SOURCE_LOCATION};
 		const TCHAR* Failure = TEXT("viewSkipped");
 		int32 Draws = 0;
-		int64 BaseWords() const { return int64(FMath::DivideAndRoundUp(ViewRect.Width(), 32 / BaseBits)) * ViewRect.Height(); }
-		// Each of the two minimum sparse slots holds one key and eight depths.
-		int64 MinimumSparseWords() const { return BaseWords() + 2 * 9; }
 		void PostRenderView_RenderThread(FRDGBuilder& Graph, FSceneView& View) override;
 	};
+
+	int64 LayoutSectionPlanes(TArray<FSectionPlane>& Planes, int64 Words, int64& DepthWords)
+	{
+		TArray<int32> Groups;
+		for (int32 I = 0; I < Planes.Num(); ++I) { Groups.Add(I); }
+		auto Root = [&](int32 I)
+		{
+			while (Groups[I] != I) { I = Groups[I] = Groups[Groups[I]]; }
+			return I;
+		};
+		for (int32 I = 0; I < Planes.Num(); ++I)
+		{
+			for (int32 J = 0; J < I; ++J)
+			{
+				auto& A = Planes[I];
+				auto& B = Planes[J];
+				if (A.Rect.Intersect(B.Rect) && A.Passes.ContainsByPredicate([&](int32 Pass) { return B.Passes.Contains(Pass); }))
+				{
+					Groups[Root(I)] = Root(J);
+				}
+			}
+		}
+		DepthWords = 0;
+		for (int32 I = 0; I < Planes.Num(); ++I)
+		{
+			auto& Plane = Planes[I];
+			Plane.Neighbors.Reset();
+			for (int32 J = 0; J < Planes.Num(); ++J)
+			{
+				if (J != I && Root(J) == Root(I) && Plane.Rect.Intersect(Planes[J].Rect)) { Plane.Neighbors.Add(J); }
+			}
+			Plane.bDepth = !Plane.Neighbors.IsEmpty();
+			const uint32 MaxRank = Plane.Neighbors.Num() + 1;
+			Plane.Bits = MaxRank < 2 ? 1 : MaxRank < 4 ? 2 : MaxRank < 16 ? 4 : MaxRank < 256 ? 8 : 16;
+			Plane.PackedOffset = uint32(Words);
+			Plane.Offset = Plane.bDepth ? uint32(DepthWords) : Plane.PackedOffset;
+			if (Plane.bDepth) { DepthWords += int64(Plane.Rect.Width()) * Plane.Rect.Height(); }
+			Words += int64(Plane.PackedStride()) * Plane.Rect.Height();
+		}
+		return Words;
+	}
 
 #if WITH_EDITOR
 	BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FSectionUniforms, )
 		SHADER_PARAMETER(uint32, PacketWidth)
-		SHADER_PARAMETER(FUintVector2, HashLayout)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, OpaqueDepth)
+		SHADER_PARAMETER(uint32, DepthWidth)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, Words)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, Depths)
 	END_GLOBAL_SHADER_PARAMETER_STRUCT()
 	IMPLEMENT_STATIC_UNIFORM_BUFFER_SLOT(CustomMaskSections);
 	IMPLEMENT_STATIC_UNIFORM_BUFFER_STRUCT(FSectionUniforms, "CustomMaskSections", CustomMaskSections);
 
-	static bool SupportsSectionFactory(const FVertexFactoryType& Factory)
+	class FPackSectionRanksCS final : public FGlobalShader
 	{
-		const FName Name = Factory.GetFName();
-		return Name == TEXT("FLocalVertexFactory") || Name == TEXT("FInstancedStaticMeshVertexFactory") || Name == TEXT("FSplineMeshVertexFactory") ||
-			Name == TEXT("TGPUSkinVertexFactoryDefault") || Name == TEXT("TGPUSkinVertexFactoryUnlimited") ||
-			Name == TEXT("TGPUSkinAPEXClothVertexFactoryDefault") || Name == TEXT("TGPUSkinAPEXClothVertexFactoryUnlimited");
-	}
-
-	class FEvaluateSectionMaterial : SHADER_PERMUTATION_BOOL("CUSTOM_MASK_SECTION_MATERIAL");
-	using FSectionPermutation = TShaderPermutationDomain<FEvaluateSectionMaterial>;
-
-	static bool NeedsSectionPixelMaterial(const FMaterial& Material, bool bModifiesPosition, bool bUsesPixelDepthOffset)
-	{
-		// TryAddMeshBatch in UE's HitProxy processor substitutes the default material
-		// for a single-sided, solid-coverage surface with no vertex displacement.
-		return !Material.WritesEveryPixel() || ((Material.IsTwoSided() || bModifiesPosition) &&
-			(bUsesPixelDepthOffset || Material.IsDitheredLODTransition()));
-	}
+		DECLARE_GLOBAL_SHADER(FPackSectionRanksCS);
+		SHADER_USE_PARAMETER_STRUCT(FPackSectionRanksCS, FGlobalShader);
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(FIntVector4, Bounds)
+			SHADER_PARAMETER(FUintVector4, Layout)
+			SHADER_PARAMETER(FUintVector4, Neighbors)
+			SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, Descriptors)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, Depths)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, Packed)
+		END_SHADER_PARAMETER_STRUCT()
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& P, FShaderCompilerEnvironment& Out)
+		{
+			FGlobalShader::ModifyCompilationEnvironment(P, Out);
+			Out.SetDefine(TEXT("CUSTOM_MASK_SECTION_RANKS"), 1);
+		}
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& P) { return IsFeatureLevelSupported(P.Platform, ERHIFeatureLevel::SM5); }
+	};
+	IMPLEMENT_GLOBAL_SHADER(FPackSectionRanksCS, "/MovieGraphMask/MovieGraphCustomMaskGPUNode.usf", "PackSectionRanksCS", SF_Compute);
 
 	static bool CompileSectionShader(const FMeshMaterialShaderPermutationParameters& P)
 	{
-		if (!IsPCPlatform(P.Platform) || !SupportsSectionFactory(*P.VertexFactoryType)) { return false; }
-		const auto& M = P.MaterialParameters;
-		if (FSectionPermutation(P.PermutationId).Get<FEvaluateSectionMaterial>())
-		{
-			return IsTranslucentBlendMode(M) && (!M.bWritesEveryPixel || M.bIsDitheredLODTransition || M.bHasPixelDepthOffsetConnected);
-		}
-		return M.bIsSpecialEngineMaterial;
-	}
-
-	static const TCHAR* UnsupportedSection(const FMeshBatch& Mesh, const FPrimitiveSceneProxy& Primitive)
-	{
-		if (!SupportsSectionFactory(*Mesh.VertexFactory->GetType())) { return TEXT("sectionVertexFactory"); }
-		if (Primitive.GetCustomHitProxyIdBuffer() || Primitive.HasPerInstanceHitProxies()) { return TEXT("perVertexOrInstanceHitProxy"); }
-		return nullptr;
+		return IsPCPlatform(P.Platform) && P.MaterialParameters.bIsSpecialEngineMaterial &&
+			P.VertexFactoryType->GetFName() == TEXT("FLocalVertexFactory");
 	}
 
 	class FSectionVS final : public FMeshMaterialShader
 	{
 		DECLARE_SHADER_TYPE(FSectionVS, MeshMaterial);
 	public:
-		using FPermutationDomain = FSectionPermutation;
 		FSectionVS() = default;
 		FSectionVS(const ShaderMetaType::CompiledShaderInitializerType& I) : FMeshMaterialShader(I) {}
-		static bool ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& P)
-		{
-			return CompileSectionShader(P) || (!P.PermutationId && IsPCPlatform(P.Platform) && SupportsSectionFactory(*P.VertexFactoryType) &&
-				IsTranslucentBlendMode(P.MaterialParameters) && P.MaterialParameters.bMaterialMayModifyMeshPosition && P.MaterialParameters.bWritesEveryPixel);
-		}
+		static bool ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& P) { return CompileSectionShader(P); }
 	};
 
 	struct FSectionElement : FMeshMaterialShaderElementData
 	{
 		FIntVector4 Rect;
 		FUintVector2 Layout;
-		const FMaterialRenderProxy* CoverageProxy;
-		const FMaterial* CoverageMaterial;
 	};
 
 	class FSectionPS final : public FMeshMaterialShader
 	{
 		DECLARE_SHADER_TYPE(FSectionPS, MeshMaterial);
 	public:
-		using FPermutationDomain = FSectionPermutation;
 		FSectionPS() = default;
 		FSectionPS(const ShaderMetaType::CompiledShaderInitializerType& I) : FMeshMaterialShader(I)
 		{
@@ -285,7 +278,7 @@ namespace UE::MovieGraph::MaskGPU
 			const FMaterialRenderProxy& Proxy, const FMaterial& Material, const FSectionElement& Element,
 			FMeshDrawSingleShaderBindings& ShaderBindings) const
 		{
-			FMeshMaterialShader::GetShaderBindings(S, Level, Primitive, *Element.CoverageProxy, *Element.CoverageMaterial, Element, ShaderBindings);
+			FMeshMaterialShader::GetShaderBindings(S, Level, Primitive, Proxy, Material, Element, ShaderBindings);
 			ShaderBindings.Add(Rect, Element.Rect);
 			ShaderBindings.Add(Layout, Element.Layout);
 		}
@@ -303,62 +296,76 @@ namespace UE::MovieGraph::MaskGPU
 		FSectionProcessor(const FViewInfo& View, FMeshPassDrawListContext* Context, FSectionCapture& InCapture)
 			: FMeshPassProcessor(EMeshPass::Num, View.Family->Scene->GetRenderScene(), View.GetFeatureLevel(), &View, Context), Capture(InCapture)
 		{
-			// On exactly coincident geometry the native view's last draw wins and can
-			// change between runs. Keep the opaque occluder at an equal device depth.
-			State.SetDepthStencilState(TStaticDepthStencilState<false, CF_DepthNear>::GetRHI());
+			for (auto& Plane : Capture.Planes)
+			{
+				ById.Add(Plane.ProxyId, &Plane);
+				for (int32 Alias : Plane.Aliases) { ById.Add(Alias, &Plane); }
+				auto& Single = SinglePlane.FindOrAdd(Plane.Primitive, &Plane);
+				if (Single != &Plane) { Single = nullptr; }
+			}
+			State.SetDepthStencilState(TStaticDepthStencilState<false, CF_DepthNearOrEqual>::GetRHI());
 			State.SetBlendState(TStaticBlendState<CW_NONE>::GetRHI());
 		}
 
-	private:
-		void AddMeshBatch(const FMeshBatch&, uint64, const FPrimitiveSceneProxy*, int32) override
+		void AddMeshBatch(const FMeshBatch& Mesh, uint64 Elements, const FPrimitiveSceneProxy* Primitive, int32 StaticMeshId) override
 		{
-			// This processor submits already collected sections with their material and visibility plane.
-			checkNoEntry();
-		}
-	public:
-
-		void DrawSection(const FMeshBatch& Mesh, uint64 Elements, const FPrimitiveSceneProxy* Primitive, int32 StaticMeshId,
-			const FSectionPlane& Plane, const FMaterial* Original, TMeshProcessorShaders<FSectionVS, FSectionPS> Shaders)
-		{
-			const auto Reject = [&](const TCHAR* Reason)
+			if (Capture.Failure || !Mesh.bUseForMaterial || !Mesh.bSelectable || !Primitive->IsSelectable() ||
+				Mesh.BatchHitProxyId == FHitProxyId::InvisibleHitProxyId) { return; }
+			const FMaterial* Original = Mesh.MaterialRenderProxy->GetMaterialNoFallback(FeatureLevel);
+			if (!Original) { Capture.Failure = TEXT("materialUnavailable"); return; }
+			if (!IsTranslucentBlendMode(*Original)) { return; }
+			const FHitProxyId Id = Mesh.BatchHitProxyId == FHitProxyId() ? Primitive->GetPrimitiveSceneInfo()->DefaultDynamicHitProxyId : Mesh.BatchHitProxyId;
+			const FColor Color = Id.GetColor();
+			const int32 Key = (int32(Color.R) << 16) | (int32(Color.G) << 8) | Color.B;
+			const auto Component = Primitive->GetPrimitiveComponentId();
+			FSectionPlane* Plane = ById.FindRef(Key);
+			if (!Plane || Plane->Primitive != Component) { Plane = SinglePlane.FindRef(Component); }
+			if (!Plane) { Capture.Failure = TEXT("unmappedSection"); return; }
+			// UE can re-register a component after the frame's signature check. Use
+			// the rendered ID against that same snapshot, including dictionary misses.
+			const uint16 Selection = Capture.ResolveSelection(Key);
+			if (Observed.Contains(Plane) && Plane->Selection != Selection) { Capture.Failure = TEXT("splitSectionBinding"); return; }
+			Observed.Add(Plane);
+			Plane->ProxyId = Key;
+			Plane->Selection = Selection;
+			// The native HitProxy shader uses triangle coverage for these materials.
+			// Preserve the original mesh's cull mode, including two-sided glass.
+			if (Mesh.VertexFactory->GetType()->GetFName() != TEXT("FLocalVertexFactory") ||
+				!Original->WritesEveryPixel() || Original->MaterialModifiesMeshPosition_RenderThread() || Original->MaterialUsesPixelDepthOffset_RenderThread() ||
+				Original->IsDitheredLODTransition() || Primitive->GetCustomHitProxyIdBuffer())
 			{
-				Capture.Failure = Reason;
-			};
-			const bool bOriginalVS = Shaders.VertexShader.IsValid();
-			const FMaterialRenderProxy* CoverageProxy = Mesh.MaterialRenderProxy;
-			const FMaterial* CoverageMaterial = Original;
-			if (!Shaders.PixelShader.IsValid())
-			{
-				CoverageProxy = UMaterial::GetDefaultMaterial(MD_Surface)->GetRenderProxy();
-				CoverageMaterial = CoverageProxy->GetMaterialNoFallback(FeatureLevel);
-				FMaterialShaderTypes Types;
-				if (!bOriginalVS) { Types.AddShaderType<FSectionVS>(); }
-				Types.AddShaderType<FSectionPS>();
-				FMaterialShaders Available;
-				if (!CoverageMaterial || !CoverageMaterial->TryGetShaders(Types, Mesh.VertexFactory->GetType(), Available))
-				{
-					Reject(TEXT("sectionShader"));
-					return;
-				}
-				Available.TryGetPixelShader(Shaders.PixelShader);
-				if (!bOriginalVS) { Available.TryGetVertexShader(Shaders.VertexShader); }
+				Capture.Failure = TEXT("materialOrVertexFactory");
+				return;
 			}
+			const auto* Proxy = UMaterial::GetDefaultMaterial(MD_Surface)->GetRenderProxy();
+			const FMaterial* Default = Proxy->GetMaterialNoFallback(FeatureLevel);
+			FMaterialShaderTypes Types;
+			Types.AddShaderType<FSectionVS>();
+			Types.AddShaderType<FSectionPS>();
+			FMaterialShaders Available;
+			if (!Default || !Default->TryGetShaders(Types, Mesh.VertexFactory->GetType(), Available))
+			{
+				Capture.Failure = TEXT("sectionShader");
+				return;
+			}
+			TMeshProcessorShaders<FSectionVS, FSectionPS> Shaders;
+			Available.TryGetVertexShader(Shaders.VertexShader);
+			Available.TryGetPixelShader(Shaders.PixelShader);
 			FSectionElement Element;
 			Element.InitializeMeshMaterialData(ViewIfDynamicMeshCommand, Primitive, Mesh, StaticMeshId, false);
-			Element.CoverageProxy = CoverageProxy;
-			Element.CoverageMaterial = CoverageMaterial;
-			Element.Rect = FIntVector4(Plane.Rect.Min.X, Plane.Rect.Min.Y, Plane.Rect.Width(), Plane.Rect.Height());
-			Element.Layout = FUintVector2(Plane.Offset, !Plane.Bits ? 3u : Plane.bDepth ? 2u : 0u);
+			Element.Rect = FIntVector4(Plane->Rect.Min.X, Plane->Rect.Min.Y, Plane->Rect.Width(), Plane->Rect.Height());
+			Element.Layout = FUintVector2(Plane->Offset, Plane->bDepth);
 			const auto Override = ComputeMeshOverrideSettings(Mesh);
-			const auto* VertexProxy = bOriginalVS ? Mesh.MaterialRenderProxy : CoverageProxy;
-			const auto* VertexMaterial = bOriginalVS ? Original : CoverageMaterial;
-			BuildMeshDrawCommands(Mesh, Elements, Primitive, *VertexProxy, *VertexMaterial, State, Shaders,
+			BuildMeshDrawCommands(Mesh, Elements, Primitive, *Proxy, *Default, State, Shaders,
 				ComputeMeshFillMode(*Original, Override), ComputeMeshCullMode(*Original, Override),
 				FMeshDrawCommandSortKey::Default, EMeshPassFeatures::Default, Element);
 			++Capture.Draws;
 		}
 	private:
 		FSectionCapture& Capture;
+		TMap<int32, FSectionPlane*> ById;
+		TMap<FPrimitiveComponentId, FSectionPlane*> SinglePlane;
+		TSet<FSectionPlane*> Observed;
 		FMeshPassProcessorRenderState State;
 	};
 
@@ -369,255 +376,6 @@ namespace UE::MovieGraph::MaskGPU
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSectionUniforms, Sections)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
-
-	struct FCollectedTranslucentMesh
-	{
-		const FMeshBatch* Mesh;
-		const FPrimitiveSceneProxy* Primitive;
-		const FMaterial* Material;
-		TMeshProcessorShaders<FSectionVS, FSectionPS> MaterialShaders;
-		int32 StaticMeshId, PlaneIndex;
-	};
-
-	static FIntRect ProjectMaskBounds(const FViewInfo& View, const FPrimitiveSceneProxy& Primitive)
-	{
-		const FIntRect Full = View.ViewRect;
-		if (Primitive.IsFirstPerson()) { return Full; }
-		const auto& Bounds = Primitive.GetBounds();
-		FVector2D Min(Full.Max.X, Full.Max.Y), Max(Full.Min.X, Full.Min.Y);
-		for (int32 Corner = 0; Corner < 8; ++Corner)
-		{
-			const FVector Signs((Corner & 1) ? 1. : -1., (Corner & 2) ? 1. : -1., (Corner & 4) ? 1. : -1.);
-			const FVector4 Clip = View.WorldToScreen(Bounds.Origin + Bounds.BoxExtent * Signs);
-			FVector2D Pixel;
-			if (Clip.ContainsNaN() || Clip.W <= UE_KINDA_SMALL_NUMBER || !View.ScreenToPixel(Clip, Pixel) || Pixel.ContainsNaN()) { return Full; }
-			Min = Min.ComponentMin(Pixel);
-			Max = Max.ComponentMax(Pixel);
-		}
-		return FIntRect(FMath::FloorToInt(FMath::Clamp(Min.X - 2., double(Full.Min.X), double(Full.Max.X))),
-			FMath::FloorToInt(FMath::Clamp(Min.Y - 2., double(Full.Min.Y), double(Full.Max.Y))),
-			FMath::CeilToInt(FMath::Clamp(Max.X + 2., double(Full.Min.X), double(Full.Max.X))),
-			FMath::CeilToInt(FMath::Clamp(Max.Y + 2., double(Full.Min.Y), double(Full.Max.Y))));
-	}
-
-	static void LayoutSectionPacket(FSectionCapture& Capture);
-
-	// The stock opaque-only HitProxy pass already drew the opaque sections. Draw each remaining
-	// translucent mesh batch once in the same view. Keep actual mesh IDs until the normal
-	// post-submission registry snapshot is available, including on the first temporal.
-	static void CollectSingleTraversal(const FViewInfo& View, FSectionCapture& Capture, TArray<FCollectedTranslucentMesh>& Meshes)
-	{
-		// Editor foreground batches can override depth after the scene pass. Their
-		// special priority cannot be reconstructed from the final opaque depth.
-		if (!View.TopViewMeshElements.IsEmpty() || View.TopBatchedViewElements.HasPrimsToDraw() ||
-			!View.ViewMeshElements.IsEmpty() || !View.DynamicEditorMeshElements.IsEmpty() ||
-			View.SimpleElementCollector.HasAnyPrimitives() || View.EditorSimpleElementCollector.HasAnyPrimitives() ||
-			View.BatchedViewElements.HasPrimsToDraw())
-		{
-			Capture.Failure = TEXT("viewOverlayElements");
-			return;
-		}
-		TMap<uint64, int32> PlaneById;
-		TMap<FPrimitiveComponentId, FIntRect> Bounds;
-		const auto Collect = [&](const FMeshBatch& Mesh, const FPrimitiveSceneProxy* Primitive, int32 StaticMeshId)
-		{
-			if (Capture.Failure || !Primitive || !Primitive->IsSelectable() || !Mesh.bUseForMaterial || !Mesh.bSelectable ||
-				Mesh.BatchHitProxyId == FHitProxyId::InvisibleHitProxyId) { return; }
-			const auto Component = Primitive->GetPrimitiveComponentId();
-			const FMaterial* Material = Mesh.MaterialRenderProxy->GetMaterialNoFallback(View.GetFeatureLevel());
-			if (!Material)
-			{
-				Capture.Failure = TEXT("materialUnavailable");
-				return;
-			}
-			if (!IsTranslucentBlendMode(*Material))
-			{
-				if (Capture.bNeedsSelectiveBlockers) { Capture.DrawnOpaque.Add(Component); }
-				return;
-			}
-			const FHitProxyId HitId = Mesh.BatchHitProxyId == FHitProxyId() ? Primitive->GetPrimitiveSceneInfo()->DefaultDynamicHitProxyId : Mesh.BatchHitProxyId;
-			const auto* Hit = GetHitProxyById(HitId);
-			if (Hit && Hit->AlwaysAllowsTranslucentPrimitives())
-			{
-				if (Capture.bNeedsSelectiveBlockers) { Capture.DrawnOpaque.Add(Component); }
-				return; // Already present in UE's opaque-only color and depth.
-			}
-			if (const TCHAR* Reason = UnsupportedSection(Mesh, *Primitive))
-			{
-				Capture.Failure = Reason;
-				return;
-			}
-			TMeshProcessorShaders<FSectionVS, FSectionPS> MaterialShaders;
-			const bool bDisplaced = Material->MaterialModifiesMeshPosition_RenderThread();
-			const bool bUsesPixelDepthOffset = Material->MaterialUsesPixelDepthOffset_RenderThread();
-			const bool bPixelMaterial = NeedsSectionPixelMaterial(*Material, bDisplaced, bUsesPixelDepthOffset);
-			if (bPixelMaterial || bDisplaced)
-			{
-				// Only use a published material permutation. TryGetShaders can enqueue new
-				// material compiles while native HitProxy commands are still using this proxy.
-				const auto* Map = Material->GetRenderingThreadShaderMap();
-				const auto* MeshMap = Map ? Map->GetMeshShaderMap(Mesh.VertexFactory->GetType()) : nullptr;
-				FSectionPermutation Permutation;
-				Permutation.Set<FEvaluateSectionMaterial>(bPixelMaterial);
-				auto* Vertex = MeshMap ? MeshMap->GetShader(&FSectionVS::GetStaticType(), Permutation.ToDimensionValueId()) : nullptr;
-				auto* Pixel = MeshMap && bPixelMaterial ? MeshMap->GetShader(&FSectionPS::GetStaticType(), Permutation.ToDimensionValueId()) : nullptr;
-				if (!Vertex || (bPixelMaterial && !Pixel))
-				{
-					Capture.Failure = bPixelMaterial ? TEXT("sectionPixelMaterialShader") : TEXT("displacedSectionShader");
-					return;
-				}
-				MaterialShaders.VertexShader = TShaderRef<FSectionVS>(static_cast<FSectionVS*>(Vertex), *Map);
-				if (Pixel) { MaterialShaders.PixelShader = TShaderRef<FSectionPS>(static_cast<FSectionPS*>(Pixel), *Map); }
-			}
-			const FColor Id = HitId.GetColor();
-			const int32 Proxy = (int32(Id.R) << 16) | (int32(Id.G) << 8) | Id.B;
-			const uint64 Key = (uint64(Component.PrimIDValue) << 32) | uint32(Proxy);
-			int32* Index = PlaneById.Find(Key);
-			// Material displacement may exceed the component bounds in the editor.
-			// Keep the whole camera aperture for a displaced section, within the same budget.
-			const bool bUnbounded = Material->MaterialModifiesMeshPosition_RenderThread() && Primitive->GetMaxWorldPositionOffsetExtent() <= 0.f;
-			if (!Index)
-			{
-				FIntRect* Rect = Bounds.Find(Component);
-				if (!Rect)
-				{
-					FIntRect Projected = ProjectMaskBounds(View, *Primitive);
-					Projected.Clip(Capture.ContentRect);
-					Rect = &Bounds.Add(Component, Projected);
-				}
-				if (!bUnbounded && Rect->IsEmpty()) { return; }
-				const int32 NewIndex = Capture.Planes.AddDefaulted();
-				auto& Plane = Capture.Planes[NewIndex];
-				Plane.Primitive = Component;
-				Plane.ProxyId = Proxy;
-				Plane.Rect = bUnbounded ? Capture.ContentRect : *Rect;
-				Index = &PlaneById.Add(Key, NewIndex);
-			}
-			else if (bUnbounded) { Capture.Planes[*Index].Rect = Capture.ContentRect; }
-			Capture.bReadsOpaqueDepth |= bPixelMaterial && bUsesPixelDepthOffset;
-			Meshes.Add({&Mesh, Primitive, Material, MaterialShaders, StaticMeshId, *Index});
-		};
-		for (FSceneSetBitIterator Visible(View.PrimitiveVisibilityMap); Visible; ++Visible)
-		{
-			const int32 Index = Visible.GetIndex();
-			const FPrimitiveSceneInfo* Info = View.Family->Scene->GetPrimitiveSceneInfo(Index);
-			const auto& Relevance = View.PrimitiveViewRelevanceMap[Index];
-			if (!Info || !Relevance.bDrawRelevance || !Relevance.bRenderInMainPass || !Info->Proxy->IsSelectable()) { continue; }
-			if (Info->Proxy->IsNaniteMesh())
-			{
-				if (Capture.bNeedsSelectiveBlockers && (Relevance.bOpaque || Relevance.bMasked)) { Capture.DrawnOpaque.Add(Info->PrimitiveComponentId); }
-				if (Relevance.HasTranslucency())
-				{
-					Capture.Failure = TEXT("naniteSection");
-					return;
-				}
-				continue;
-			}
-			if (!Relevance.bStaticRelevance) { continue; }
-			const auto& LOD = View.PrimitivesLODMask[Index];
-			if (LOD.IsLODRange() && Relevance.HasTranslucency())
-			{
-				Capture.Failure = TEXT("perInstanceLODRange");
-				return;
-			}
-			for (int32 M = 0; M < Info->StaticMeshes.Num(); ++M)
-			{
-				if (LOD.ContainsLOD(Info->StaticMeshRelevances[M].GetLODIndex()))
-				{
-					const auto& Mesh = Info->StaticMeshes[M];
-					if (LOD.IsDithered() && !View.StaticMeshFadeOutDitheredLODMap[Mesh.Id] && !View.StaticMeshFadeInDitheredLODMap[Mesh.Id]) { continue; }
-					Collect(Mesh, Info->Proxy, Mesh.Id);
-				}
-			}
-		}
-		for (const auto& Dynamic : View.DynamicMeshElements)
-		{
-			if (Dynamic.GetRenderInMainPass()) { Collect(*Dynamic.Mesh, Dynamic.PrimitiveSceneProxy, INDEX_NONE); }
-		}
-		if (!Capture.Failure && !Capture.Planes.IsEmpty()) { LayoutSectionPacket(Capture); }
-	}
-
-	static void LayoutSectionPacket(FSectionCapture& Capture)
-	{
-		// Only overlapping projected bounds need comparable device depths. An isolated
-		// section needs one coverage bit. No per-mask full-resolution image is allocated.
-		TArray<int32> ByLeft;
-		for (int32 I = 0; I < Capture.Planes.Num(); ++I) { ByLeft.Add(I); }
-		ByLeft.Sort([&](int32 A, int32 B) { return Capture.Planes[A].Rect.Min.X < Capture.Planes[B].Rect.Min.X; });
-		for (int32 I = 0; I < ByLeft.Num(); ++I)
-		{
-			auto& A = Capture.Planes[ByLeft[I]];
-			for (int32 J = I + 1; J < ByLeft.Num(); ++J)
-			{
-				auto& B = Capture.Planes[ByLeft[J]];
-				if (B.Rect.Min.X >= A.Rect.Max.X) { break; }
-				if (A.Rect.Intersect(B.Rect)) { A.bDepth = B.bDepth = true; }
-			}
-		}
-		const int64 BaseWords = Capture.BaseWords();
-		const auto PlaneWords = [](const FSectionPlane& P) { return int64(P.PackedStride()) * P.Rect.Height(); };
-		int64 Words = BaseWords;
-		for (auto& Plane : Capture.Planes)
-		{
-			Plane.Bits = Plane.bDepth ? 32 : 1;
-			Words += PlaneWords(Plane);
-		}
-		Capture.DenseBytes = SectionPacketBytes(Words);
-		Capture.bDenseExtentFits = GetProxyPacketExtent(Words).X != 0;
-		if (!Capture.bDenseExtentFits || Capture.DenseBytes > Capture.AvailableBytes)
-		{
-			if (!GetProxyPacketExtent(Capture.MinimumSparseWords()).X) { Capture.Failure = TEXT("sectionTextureExtent"); return; }
-			// Bounds, especially those of unbounded WPO, can be far larger than the
-			// covered surface. Cache only actual (section,pixel) depths in this case.
-			// Full device Z and a unique key are retained; a collision cannot alias IDs.
-			uint64 Keys = 1;
-			Words = BaseWords;
-			for (auto& P : Capture.Planes)
-			{
-				P.Bits = 0;
-				P.Offset = uint32(Keys);
-				Keys += int64(P.PackedStride()) * P.Rect.Height();
-			}
-			if (Keys > MAX_uint32) { Capture.Failure = TEXT("sectionKeyRange"); return; }
-			// Each key covers eight horizontal depths. Nearby covered pixels share
-			// one key, and partial runs still retain a separate exact Z at each pixel.
-			uint32 Slots = 0;
-			uint32 Upper = uint32(FMath::Min<uint64>(Capture.AvailableBytes / (9 * sizeof(uint32)), MAX_int32 / 9));
-			while (Slots < Upper)
-			{
-				const uint32 Mid = Slots + (Upper - Slots + 1) / 2;
-				const int64 CandidateWords = Words + int64(Mid) * 9;
-				if (GetProxyPacketExtent(CandidateWords).X && SectionPacketBytes(CandidateWords) <= Capture.AvailableBytes) { Slots = Mid; }
-				else { Upper = Mid - 1; }
-			}
-			if (Slots < 2) { Capture.Failure = TEXT("singleTraversalBudget"); return; }
-			// Double hashing requires a prime capacity so that every probe is distinct.
-			auto IsPrime = [](uint32 Candidate)
-			{
-				if (!(Candidate & 1u)) { return Candidate == 2; }
-				for (uint32 D = 3; D <= Candidate / D; D += 2)
-				{
-					if (Candidate % D == 0) { return false; }
-				}
-				return true;
-			};
-			while (!IsPrime(Slots)) { --Slots; }
-			Capture.HashLayout = FUintVector2(uint32(Words), Slots);
-			Words += int64(Slots) * 9;
-		}
-		else
-		{
-			Words = BaseWords;
-			for (auto& Plane : Capture.Planes)
-			{
-				Plane.Offset = uint32(Words);
-				Words += PlaneWords(Plane);
-			}
-		}
-		Capture.Extent = GetProxyPacketExtent(Words);
-		Capture.PacketBytes = SectionPacketBytes(Words);
-		if (!Capture.Extent.X) { Capture.Failure = TEXT("sectionTextureExtent"); }
-	}
 #endif
 
 	void FSectionCapture::PostRenderView_RenderThread(FRDGBuilder& Graph, FSceneView& SceneView)
@@ -627,51 +385,26 @@ namespace UE::MovieGraph::MaskGPU
 		if (!SceneView.bIsViewInfo || SceneView.Family->Views.Num() != 1 || SceneView.bAllowTranslucentPrimitivesInHitProxy) { return; }
 		const auto& View = static_cast<const FViewInfo&>(SceneView);
 		const auto* Textures = View.GetSceneTexturesChecked();
-		if (!Textures || !Textures->Depth.Target || Textures->Depth.Target->Desc.NumSamples != 1 ||
-			View.ViewRect.IsEmpty() || View.UnscaledViewRect.IsEmpty())
+		if (View.ViewRect != ViewRect || !Textures || !Textures->Depth.Target || Textures->Depth.Target->Desc.NumSamples != 1)
 		{
 			Failure = TEXT("opaqueDepthExtent");
 			return;
 		}
 		Failure = nullptr;
-		TArray<FCollectedTranslucentMesh> Collected;
-		if (View.LensDistortionLUT.IsEnabled() || View.ViewRect != ViewRect || View.UnscaledViewRect != ViewRect)
-		{
-			// HitProxyCopy already applied this transform to the opaque IDs. Apply
-			// the same mapping when looking up the other fragments of this view.
-			Mapping = MakeShared<FSectionViewMapping>();
-			const auto& Output = View.UnscaledViewRect;
-			Mapping->ToViewport = FVector4f(1.f / Output.Width(), 1.f / Output.Height(),
-				-float(Output.Min.X) / Output.Width(), -float(Output.Min.Y) / Output.Height());
-			Mapping->Raster = FIntVector4(View.ViewRect.Min.X, View.ViewRect.Min.Y, View.ViewRect.Width(), View.ViewRect.Height());
-			ContentRect.Clip(View.UnscaledViewRect);
-			Mapping->Output = FIntVector4(ContentRect.Min.X, ContentRect.Min.Y, ContentRect.Max.X, ContentRect.Max.Y);
-			ContentRect = View.ViewRect;
-			if (View.LensDistortionLUT.IsEnabled())
-			{
-				Graph.QueueTextureExtraction(View.LensDistortionLUT.UndistortingDisplacementTexture, &Mapping->Undistort);
-			}
-		}
-		CollectSingleTraversal(View, *this, Collected);
-		if (Failure || Planes.IsEmpty()) { return; }
 		const auto Desc = FRDGTextureDesc::Create2D(Extent, PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV);
 		auto* Output = Graph.CreateTexture(Desc, TEXT("MovieGraphMask.SharedSections"));
 		auto* Words = Graph.CreateUAV(Output);
 		AddClearUAVPass(Graph, Words, 0u);
 		auto DepthDesc = Desc;
-		DepthDesc.Extent = FIntPoint(1, 1);
-		const bool bSparse = HashLayout.Y != 0;
-		const bool bReuseFlag = bSparse && Overflow->Flag.IsValid();
-		auto* Depths = bReuseFlag ? Graph.RegisterExternalTexture(Overflow->Flag) : Graph.CreateTexture(DepthDesc, TEXT("MovieGraphMask.SectionDepth"));
+		DepthDesc.Extent = DepthExtent;
+		auto* Depths = Graph.CreateTexture(DepthDesc, TEXT("MovieGraphMask.SectionDepth"));
 		auto* DepthUAV = Graph.CreateUAV(Depths);
-		if (!bReuseFlag) { AddClearUAVPass(Graph, DepthUAV, 0u); }
-		if (bSparse && !bReuseFlag) { Graph.QueueTextureExtraction(Depths, &Overflow->Flag); }
+		AddClearUAVPass(Graph, DepthUAV, 0u);
 		auto* Uniforms = Graph.AllocParameters<FSectionUniforms>();
 		Uniforms->PacketWidth = Extent.X;
 		Uniforms->Words = Words;
-		Uniforms->HashLayout = HashLayout;
+		Uniforms->DepthWidth = DepthExtent.X;
 		Uniforms->Depths = DepthUAV;
-		Uniforms->OpaqueDepth = bReadsOpaqueDepth ? Textures->Depth.Target : GSystemTextures.GetBlackDummy(Graph);
 		auto* P = Graph.AllocParameters<FSectionRasterParameters>();
 		P->View.View = View.ViewUniformBuffer;
 		P->View.InstancedView = View.GetInstancedViewUniformBuffer();
@@ -686,52 +419,123 @@ namespace UE::MovieGraph::MaskGPU
 			[&](FDynamicPassMeshDrawListContext* Context)
 			{
 				FSectionProcessor Processor(View, Context, *this);
-				for (const auto& Section : Collected)
+				TSet<FPrimitiveComponentId> Candidates;
+				for (const auto& Plane : Planes) { Candidates.Add(Plane.Primitive); }
+				for (FSceneSetBitIterator Visible(View.PrimitiveVisibilityMap); Visible; ++Visible)
 				{
-					Processor.DrawSection(*Section.Mesh, ~0ull, Section.Primitive, Section.StaticMeshId, Planes[Section.PlaneIndex], Section.Material, Section.MaterialShaders);
+					const int32 Index = Visible.GetIndex();
+					const FPrimitiveSceneInfo* Info = View.Family->Scene->GetPrimitiveSceneInfo(Index);
+					if (!Info) { continue; }
+					const auto& Relevance = View.PrimitiveViewRelevanceMap[Index];
+					if (!Relevance.bDrawRelevance || !Relevance.bRenderInMainPass || !Info->Proxy->IsSelectable()) { continue; }
+					// A native Selective uses ShowOnly. The opaque depth is reusable
+					// only when the rendered blockers belong to that same allow-list.
+					if ((Relevance.bOpaque || Relevance.bMasked) && !OpaquePrimitives->Contains(Info->PrimitiveComponentId) &&
+						(Info->Proxy->IsNaniteMesh() || Info->StaticMeshes.ContainsByPredicate([](const auto& Mesh)
+						{ return Mesh.bUseForMaterial && Mesh.bSelectable && Mesh.BatchHitProxyId != FHitProxyId::InvisibleHitProxyId; })))
+					{
+						Failure = TEXT("differentOpaqueBlockers");
+						break;
+					}
+					if (!Candidates.Contains(Info->PrimitiveComponentId)) { continue; }
+					if (Info->Proxy->IsNaniteMesh()) { Failure = TEXT("naniteSection"); break; }
+					if (Relevance.bStaticRelevance)
+					{
+						const auto& LOD = View.PrimitivesLODMask[Index];
+						if (LOD.IsLODRange() || LOD.IsDithered()) { Failure = TEXT("perInstanceOrDitheredLOD"); break; }
+						for (int32 M = 0; M < Info->StaticMeshes.Num(); ++M)
+						{
+							const auto& Mesh = Info->StaticMeshes[M];
+							if (LOD.ContainsLOD(Info->StaticMeshRelevances[M].GetLODIndex()))
+							{
+								Processor.AddMeshBatch(Mesh, ~0ull, Info->Proxy, Mesh.Id);
+							}
+						}
+					}
+				}
+				for (const auto& Dynamic : View.DynamicMeshElements)
+				{
+					const auto* Primitive = Dynamic.PrimitiveSceneProxy;
+					if (!Primitive || !Primitive->IsSelectable()) { continue; }
+					const auto& Mesh = *Dynamic.Mesh;
+					const auto Id = Primitive->GetPrimitiveComponentId();
+					if (Dynamic.GetHasOpaqueOrMaskedMaterial() && Dynamic.GetRenderInMainPass() &&
+						Mesh.bUseForMaterial && Mesh.bSelectable && Mesh.BatchHitProxyId != FHitProxyId::InvisibleHitProxyId &&
+						!OpaquePrimitives->Contains(Id))
+					{
+						Failure = TEXT("differentOpaqueBlockers");
+						break;
+					}
+					if (Candidates.Contains(Id)) { Processor.AddMeshBatch(Mesh, ~0ull, Primitive, INDEX_NONE); }
 				}
 			});
 		if (Failure) { return; }
+		TArray<FUintVector4> Neighbors;
+		TArray<uint32> Starts;
+		for (const auto& Plane : Planes)
+		{
+			Starts.Add(Neighbors.Num());
+			for (const int32 J : Plane.Neighbors)
+			{
+				const auto& Other = Planes[J];
+				Neighbors.Emplace(Other.Rect.Min.X, Other.Rect.Min.Y, Other.Rect.Width(), Other.Rect.Height());
+				Neighbors.Emplace(Other.Offset, J, 0, 0);
+			}
+		}
+		if (!Neighbors.IsEmpty())
+		{
+			auto* Data = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("MovieGraphMask.SectionNeighbors"), MoveTemp(Neighbors)));
+			TShaderMapRef<FPackSectionRanksCS> Shader(GetGlobalShaderMap(View.GetFeatureLevel()));
+			for (int32 I = 0; I < Planes.Num(); ++I)
+			{
+				const auto& Plane = Planes[I];
+				if (!Plane.bDepth) { continue; }
+				auto* Params = Graph.AllocParameters<FPackSectionRanksCS::FParameters>();
+				Params->Bounds = FIntVector4(Plane.Rect.Min.X, Plane.Rect.Min.Y, Plane.Rect.Width(), Plane.Rect.Height());
+				Params->Layout = FUintVector4(Plane.Offset, Plane.PackedOffset, Plane.Bits, DepthExtent.X);
+				Params->Neighbors = FUintVector4(Starts[I], Plane.Neighbors.Num(), I, Extent.X);
+				Params->Descriptors = Data;
+				Params->Depths = Depths;
+				Params->Packed = Words;
+				FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMaskGPU Pack section ranks"), Shader, Params,
+					FIntVector(FMath::DivideAndRoundUp(Plane.PackedStride(), 8), FMath::DivideAndRoundUp(Plane.Rect.Height(), 8), 1));
+			}
+		}
 		Graph.QueueTextureExtraction(Output, &Packet);
 #endif
 	}
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
-	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSectionLayoutTest, "MovieGraph.CustomMask.SingleTraversalLayout",
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSectionLayoutTest, "MovieGraph.CustomMask.SharedSectionLayout",
 		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 	bool FSectionLayoutTest::RunTest(const FString&)
 	{
-		auto MakeCapture = [](uint64 Budget, bool bOverlap, int32 Routes)
+		TArray<FSectionPlane> Planes;
+		auto Add = [&](FIntRect Rect, TArray<int32> Passes, uint16 Selection)
 		{
-			auto Capture = MakeShared<FSectionCapture>();
-			Capture->Failure = nullptr;
-			Capture->ViewRect = FIntRect(0, 0, 1024, 576);
-			Capture->BaseBits = 8;
-			Capture->AvailableBytes = Budget;
-			for (int32 I = 0; I < 2; ++I)
-			{
-				auto& Plane = Capture->Planes.AddDefaulted_GetRef();
-				const int32 Left = bOverlap ? 0 : 512 * I;
-				Plane.Rect = FIntRect(Left, 0, Left + 512, 576);
-				for (int32 Pass = 0; Pass < Routes; ++Pass) { Plane.Passes.Add(Pass); }
-			}
-			LayoutSectionPacket(*Capture);
-			return Capture;
+			auto& Plane = Planes.AddDefaulted_GetRef();
+			Plane.Rect = Rect;
+			Plane.Passes = MoveTemp(Passes);
+			Plane.Selection = Selection;
 		};
-		const auto Disjoint = MakeCapture(8ull << 20, false, 1);
-		const auto Overlap = MakeCapture(8ull << 20, true, 1);
-		const auto ManyMasks = MakeCapture(8ull << 20, true, 32);
-		TestTrue(TEXT("Disjoint sections need only one bit per pixel"), !Disjoint->Failure && Disjoint->Planes[0].Bits == 1);
-		TestTrue(TEXT("Overlapping sections retain full device depth"), !Overlap->Failure && Overlap->Planes[0].Bits == 32 && Overlap->Planes[1].Bits == 32);
-		TestEqual(TEXT("Additional masks share the same packet"), ManyMasks->PacketBytes, Overlap->PacketBytes);
-		const auto Sparse = MakeCapture(1ull << 20, true, 32);
-		TestTrue(TEXT("A smaller budget stores sparse depths in the same view"), !Sparse->Failure && Sparse->HashLayout.Y >= 2 && Sparse->PacketBytes <= Sparse->AvailableBytes);
-		const auto TooSmall = MakeCapture(65536, true, 1);
-		TestTrue(TEXT("Insufficient space fails explicitly"), TooSmall->Failure && FStringView(TooSmall->Failure) == TEXTVIEW("singleTraversalBudget"));
-		// Exceed the old 4096-wide packet's maximum height without allocating a texture.
-		const int64 MaxWords = int64(MaxProxyPacketWidth) * GMaxTextureDimensions;
-		TestTrue(TEXT("Unrepresentable packet still has a finite byte estimate"),
-			!GetProxyPacketExtent(MaxWords + 1).X && SectionPacketBytes(MaxWords + 1) == SectionPacketBytes(MaxWords) + 65536);
+		Add({0,0,33,2}, {2,3}, 41);
+		Add({0,0,33,2}, {4}, 42);
+		int64 DepthWords = 0;
+		TestEqual(TEXT("Disjoint routes sharing screen pixels use independent bit rows"), LayoutSectionPlanes(Planes, 9, DepthWords), 17ll);
+		TestEqual(TEXT("Visibility-only capture needs no depth plane"), DepthWords, 0ll);
+		Planes[1].Passes.Add(3);
+		Add({30,0,40,2}, {3}, 43);
+		const int64 Words = LayoutSectionPlanes(Planes, 9, DepthWords);
+		TestEqual(TEXT("Three overlapping contenders use two-bit ranks"), Planes[0].Bits, 2u);
+		TestEqual(TEXT("Full-precision depths stay in GPU scratch"), DepthWords, 152ll);
+		TestEqual(TEXT("Rank packet includes row padding and the base only once"), Words, 23ll);
+		for (auto& Plane : Planes)
+		{
+			for (int32 Pass=5; Pass<35; ++Pass) { Plane.Passes.Add(Pass); }
+		}
+		TestEqual(TEXT("Thirty more consumers of the same sections cost no extra plane"), LayoutSectionPlanes(Planes, 9, DepthWords), Words);
+		Planes[0].Selection = Planes[1].Selection = Planes[2].Selection;
+		TestEqual(TEXT("A remapped ID may distinguish two previously equal sections"), LayoutSectionPlanes(Planes, 9, DepthWords), Words);
 		return true;
 	}
 #endif
@@ -1155,19 +959,10 @@ namespace UE::MovieGraph::MaskGPU
 	{
 		DECLARE_GLOBAL_SHADER(FCaptureReducedFieldsCS);
 		SHADER_USE_PARAMETER_STRUCT(FCaptureReducedFieldsCS, FReducedCoverageShader);
-		class FRemapSections : SHADER_PERMUTATION_BOOL("CUSTOM_MASK_REMAP_SECTIONS");
-		class FSparseSections : SHADER_PERMUTATION_BOOL("CUSTOM_MASK_SPARSE_SECTIONS");
-		using FPermutationDomain = TShaderPermutationDomain<FRemapSections, FSparseSections>;
 		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 			SHADER_PARAMETER(FIntPoint, SourceSize)
 			SHADER_PARAMETER(FUintVector4, InputLayout)
 			SHADER_PARAMETER(FUintVector4, FieldLayout)
-			SHADER_PARAMETER(FUintVector2, SectionHashLayout)
-			SHADER_PARAMETER(FVector4f, SectionToViewport)
-			SHADER_PARAMETER(FIntVector4, SectionRaster)
-			SHADER_PARAMETER(FIntVector4, SectionOutput)
-			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float2>, SectionUndistort)
-			SHADER_PARAMETER_SAMPLER(SamplerState, SectionSampler)
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, SelectionIds)
 			SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, SectionData)
 			SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, Membership)
@@ -1271,14 +1066,13 @@ namespace UE::MovieGraph::MaskGPU
 	static void AppendVisibleSection(TArray<FUintVector4>& Sections, const FSectionPlane& Plane, uint32 Selection)
 	{
 		Sections.Emplace(Plane.Rect.Min.X, Plane.Rect.Min.Y, Plane.Rect.Width(), Plane.Rect.Height());
-		Sections.Emplace(Plane.Offset, Plane.Bits, Plane.PackedStride(), Selection);
+		Sections.Emplace(Plane.PackedOffset, Plane.Bits, Plane.PackedStride(), Selection);
 	}
 
 	// Each table entry is a bit mask of the fields accepting one selection code in this batch.
 	void CaptureReducedFields(FRHICommandListImmediate& Cmd, FReducedHistory& History, uint32 Temporal, uint32 FirstField, uint32 Count, uint32 Bits,
 	                          TConstArrayView<uint32> Membership, TConstArrayView<FUintVector4> Sections,
-	                          const TRefCountPtr<IPooledRenderTarget>& Ids, FUintVector2 SectionHashLayout = FUintVector2(0, 0),
-	                          const FSectionViewMapping* Mapping = nullptr)
+	                          const TRefCountPtr<IPooledRenderTarget>& Ids)
 	{
 		check(Count > 0 && Count <= MaxFieldsPerCapture && FirstField + Count <= History.FieldCount);
 		FRDGBuilder Graph(Cmd);
@@ -1290,18 +1084,6 @@ namespace UE::MovieGraph::MaskGPU
 		P->SourceSize = History.Size;
 		P->InputLayout = FUintVector4(Ids->GetDesc().Extent.X, Bits, Sections.Num() / 2, Membership.Num());
 		P->FieldLayout = FUintVector4(Temporal * History.FieldCount + FirstField, Stride, Count, 0);
-		P->SectionHashLayout = SectionHashLayout;
-		FCaptureReducedFieldsCS::FPermutationDomain Permutation;
-		Permutation.Set<FCaptureReducedFieldsCS::FRemapSections>(Mapping && !Sections.IsEmpty());
-		Permutation.Set<FCaptureReducedFieldsCS::FSparseSections>(SectionHashLayout.Y && !Sections.IsEmpty());
-		if (Mapping && !Sections.IsEmpty())
-		{
-			P->SectionToViewport = Mapping->ToViewport;
-			P->SectionRaster = Mapping->Raster;
-			P->SectionOutput = Mapping->Output;
-			P->SectionUndistort = Mapping->Undistort ? Graph.RegisterExternalTexture(Mapping->Undistort) : GSystemTextures.GetBlackDummy(Graph);
-			P->SectionSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
-		}
 		P->SelectionIds = Graph.RegisterExternalTexture(Ids);
 		static const FUintVector4 Empty(0, 0, 0, 0);
 		if (Sections.IsEmpty())
@@ -1312,7 +1094,7 @@ namespace UE::MovieGraph::MaskGPU
 		P->Membership = Graph.CreateSRV(CreateStructuredBuffer(Graph, TEXT("MovieGraphMask.FieldMembership"), Membership));
 		P->CapturedFields = Graph.CreateUAV(Buffer);
 		FComputeShaderUtils::AddPass(Graph, RDG_EVENT_NAME("CustomMaskGPU Capture coverage fields"),
-		                             TShaderMapRef<FCaptureReducedFieldsCS>(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation), P,
+		                             TShaderMapRef<FCaptureReducedFieldsCS>(GetGlobalShaderMap(GMaxRHIFeatureLevel)), P,
 		                             FIntVector(FMath::DivideAndRoundUp(History.Size.X, 32), FMath::DivideAndRoundUp(History.Size.Y, 8), 1));
 		if (!History.Buffer)
 		{
@@ -1645,21 +1427,13 @@ namespace UE::MovieGraph::MaskGPU
 			History.FieldCount = MaxFieldsPerCapture + 1;
 			History.Samples = 1;
 			const int32 PacketStride = FMath::DivideAndRoundUp(History.Size.X, 4);
-			const FIntPoint PacketSize(PacketStride, History.Size.Y + 9);
+			const FIntPoint PacketSize(PacketStride, History.Size.Y + 1);
 			TArray<uint32> IdWords;
 			IdWords.SetNumZeroed(PacketSize.X * PacketSize.Y);
 			FSectionPlane Section;
 			Section.Rect = FIntRect(30, 6, 35, 9);
 			Section.Selection = 3;
-			Section.Offset = PacketStride * History.Size.Y;
-			FSectionPlane NearGlass;
-			NearGlass.Rect = FIntRect(7, 2, 14, 7);
-			NearGlass.Selection = 1;
-			NearGlass.Bits = 32;
-			NearGlass.Offset = Section.Offset + Section.Rect.Height();
-			FSectionPlane FarGlass = NearGlass;
-			FarGlass.Selection = 2;
-			FarGlass.Offset += NearGlass.Rect.Area();
+			Section.PackedOffset = PacketStride * History.Size.Y;
 			// Field zero is empty, field one is full and several other fields overlap.
 			const uint32 CodeFields[] = {0x10002, 0x0aaaa, 0x05556, 0x1c002};
 			TArray<uint32> Expected;
@@ -1673,18 +1447,8 @@ namespace UE::MovieGraph::MaskGPU
 					IdWords[Y * PacketStride + X / 4] |= Code << (8 * (X % 4));
 					if (Section.Rect.Contains(FIntPoint(X, Y)) && (X % 2 == 0))
 					{
-						IdWords[Section.Offset + Y - Section.Rect.Min.Y] |= 1u << (X - Section.Rect.Min.X);
+						IdWords[Section.PackedOffset + Y - Section.Rect.Min.Y] |= 1u << (X - Section.Rect.Min.X);
 						Code = Section.Selection;
-					}
-					if (NearGlass.Rect.Contains(FIntPoint(X,Y)))
-					{
-						const uint32 Local = (Y - NearGlass.Rect.Min.Y) * NearGlass.Rect.Width() + X - NearGlass.Rect.Min.X;
-						// A zero depth represents a fragment rejected by the opaque depth test.
-						const uint32 A = X % 3 == 0 ? 0 : (X & 1) ? 0x3f000000 : 0x3e000000;
-						const uint32 B = Y & 1 ? 0x3e800000 : 0;
-						IdWords[NearGlass.Offset + Local] = A;
-						IdWords[FarGlass.Offset + Local] = B;
-						if (A || B) { Code = A > B ? NearGlass.Selection : FarGlass.Selection; }
 					}
 					for (uint32 F = 0; F < History.FieldCount; ++F)
 					{
@@ -1717,15 +1481,13 @@ namespace UE::MovieGraph::MaskGPU
 				PacketStride * sizeof(uint32), reinterpret_cast<const uint8*>(IdWords.GetData()));
 			Cmd.Transition(FRHITransitionInfo(Texture, ERHIAccess::CopyDest, ERHIAccess::SRVMask));
 			auto Ids = CreateRenderTarget(Texture, TEXT("MaskFixture.Ids"));
-			TArray<FUintVector4> Sections;
-			AppendVisibleSection(Sections, Section, Section.Selection);
-			AppendVisibleSection(Sections, NearGlass, NearGlass.Selection);
-			AppendVisibleSection(Sections, FarGlass, FarGlass.Selection);
 			for (uint32 First = 0; First < History.FieldCount; First += MaxFieldsPerCapture)
 			{
 				const uint32 Count = FMath::Min<uint32>(MaxFieldsPerCapture, History.FieldCount - First);
 				TArray<uint32> Table;
 				for (uint32 Bits : CodeFields) { Table.Add((Bits >> First) & ((1u << Count) - 1)); }
+				TArray<FUintVector4> Sections;
+				AppendVisibleSection(Sections, Section, Section.Selection);
 				CaptureReducedFields(Cmd, History, 0, First, Count, 8, Table, Sections, Ids);
 			}
 			FRHIGPUBufferReadback Copy(TEXT("MaskFixture.BatchedFields"));
@@ -1743,7 +1505,7 @@ namespace UE::MovieGraph::MaskGPU
 			}
 		});
 		FlushRenderingCommands();
-		TestTrue(TEXT("All rows and tile flags match for disjoint coverage, overlapping device depths, opaque rejection and two field batches"), bAllWordsMatch);
+		TestTrue(TEXT("All rows and uniform tile flags match for overlapping fields, a selective override, two batches and partial tiles"), bAllWordsMatch);
 		return true;
 	}
 
@@ -2020,6 +1782,62 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 	// deferred renderer completes. Emitted masks still take their own names.
 	constexpr TCHAR ForegroundPassName[] = TEXT("__CustomMaskGPUForeground");
 	constexpr TCHAR BackgroundPassName[] = TEXT("__CustomMaskGPUBackground");
+	constexpr TCHAR SelectivePassPrefix[] = TEXT("__CustomMaskGPUSelective_");
+
+	static FString GetMaskPassName(const int32 PassIndex)
+	{
+		if (PassIndex == 0)
+		{
+			return ForegroundPassName;
+		}
+		if (PassIndex == 1)
+		{
+			return BackgroundPassName;
+		}
+		return FString::Printf(TEXT("%s%d"), SelectivePassPrefix, PassIndex - 2);
+	}
+
+	static TAutoConsoleVariable<int32> CVarSceneSections(TEXT("r.MovieGraph.CustomMaskGPU.SharedSections"), 1,
+		TEXT("Collect registered translucent HitProxy sections against the Background view's opaque depth."), ECVF_Default);
+
+	static bool MayDistortHitProxies(const FSceneViewFamily& Family, const FSceneView& View, const AActor* ViewActor)
+	{
+		static const IConsoleVariable* PaniniD = IConsoleManager::Get().FindConsoleVariable(TEXT("r.LensDistortion.Panini.D"));
+		if (Family.EngineShowFlags.LensDistortion && View.ViewMatrices.IsPerspectiveProjection() && PaniniD && PaniniD->GetFloat() > 0.01f)
+		{
+			return true;
+		}
+
+		// CameraCalibration keys its HitProxy displacement by the view camera's actor ID.
+		static const FName LensModule(TEXT("LensComponent"));
+		if (!ViewActor || !ViewActor->IsA<ACameraActor>() || !FModuleManager::Get().IsModuleLoaded(LensModule))
+		{
+			return false;
+		}
+		static const TSoftClassPtr<UActorComponent> LensComponentClass(FSoftObjectPath(TEXT("/Script/LensComponent.LensComponent")));
+		const UClass* LensClass = LensComponentClass.Get();
+		if (LensClass)
+		{
+			for (const UActorComponent* Component : ViewActor->GetComponents())
+			{
+				if (Component && Component->IsA(LensClass))
+				{
+					// Read the optional component's applied state on the game thread. The
+					// post-process material path attaches a MID and never warps HitProxies.
+					static const FName SetupName(TEXT("bIsDistortionSetup"));
+					static const FName MaterialName(TEXT("LastDistortionMID"));
+					const FBoolProperty* Setup = FindFProperty<FBoolProperty>(LensClass, SetupName);
+					const FObjectPropertyBase* Material = FindFProperty<FObjectPropertyBase>(LensClass, MaterialName);
+					if ((!Setup || Setup->GetPropertyValue_InContainer(Component)) &&
+						(!Material || !Material->GetObjectPropertyValue_InContainer(Component)))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
 
 	// Immutable per HitProxy snapshot. The byte palette is a reversible encoding
 	// of the existing selection values, including translucent and unmapped IDs.
@@ -2399,11 +2217,9 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		FIntRect Region{};
 		TArray<int32> Lanes;
 		int32 Weight = 1;
-		bool bSectionCapacityCheck = false;
 
 		bool Receive(TConstArrayView64<FColor> Packet) const
 		{
-			if (bSectionCapacityCheck) { return Packet.Num() == 1 && Packet[0].Bits == 0; }
 			if (Lanes.Num()>4)
 			{
 				const int32 Groups=FMath::DivideAndRoundUp(Lanes.Num(),4);
@@ -2971,12 +2787,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 
 		int32 GetSlotCount() const { return Slots.Num(); }
 		uint64 GetStagingBudget() const { return StagingBudget; }
-		uint64 AvailableCaptureBytes() const
-		{
-			const uint64 Pending = OutstandingCharge.Load();
-			const uint64 InUse = Pending + HistoryCharge.Load() + (Pending ? RetryHeadroom.Load() : 0);
-			return StagingBudget - FMath::Min(StagingBudget, InUse);
-		}
 		double ReserveHistory(uint64 Bytes)
 		{
 			const uint64 Prior = HistoryCharge.Load();
@@ -3680,9 +3490,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				if (!Copy->Frame->Combination->bInvalidReadback.Load() && !Copy->Receive(Pixels))
 				{
 					Copy->Frame->Combination->bInvalidReadback.Store(true);
-					UE_LOG(LogMovieGraphCustomMaskGPU, Error, TEXT("%s (frame=%d)."), Copy->bSectionCapacityCheck
-						? TEXT("The bounded one-view visibility table could not store every covered (section,pixel) depth; the incomplete mask was discarded")
-						: TEXT("Invalid reduced-resolution channel packet"), Copy->Frame->Sample->TraversalContext.Time.OutputFrameNumber);
+					UE_LOG(LogMovieGraphCustomMaskGPU, Error, TEXT("Invalid reduced-resolution channel packet (frame=%d)."), Copy->Frame->Sample->TraversalContext.Time.OutputFrameNumber);
 				}
 				CpuReadbackBytes-=Bytes;
 				Copy->Frame->Complete();
@@ -3926,13 +3734,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				InRenderPassNode,
 				InLayer);
 			LayerData = InLayer;
-			GPU.Overflow.Reset();
-			GPU.bUsedSparse = false;
-			GPU.LastSparseBytes = 0;
-			AdapterCaptureHeadroom = MAX_uint64;
-#if WITH_EDITOR
-			bPreparedSectionShaders = false;
-#endif
+			bReferenceDraws = FParse::Param(FCommandLine::Get(), TEXT("CustomMaskReferenceDraws"));
 			MaxReadbackGroups = MAX_int32;
 			CompactEstimate = MakeShared<FCoveragePacketEstimate>();
 			LastFrameSubmitted = 0.;
@@ -3976,7 +3778,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				return;
 			}
 			CompiledMasks = Masks;
-			bNeedsBackground = Masks->ContainsByPredicate([](const FCompiledCustomMask& Mask) { return Mask.bIncludeBehindTranslucency; });
 			bUseAttributeSelectors = ParentNode->bDeferredMotionBlur || ParentNode->bDeferredDepthOfField || Masks->ContainsByPredicate(
 				[](const FCompiledCustomMask& Mask) { return Mask.AttributeChannels != 0; });
 			RenderDataIdentifiers.Reset();
@@ -4100,50 +3901,54 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			// MovieGraph preview and sample-file consumers keep their own physical targets.
 			bAllowViewTargetReuse = bDirectReadback && bSkipRenderingDuringWarmUp && !Settings->GetWriteAllSamples() &&
 				Settings->GetTileCount() == FIntPoint(1, 1) && Settings->GetTileOverlapPercentage() == 0.f;
-			bCombinedView = !InTimeData.bDiscardOutput && bNeedsBackground;
-			if (bCombinedView && (!WITH_EDITOR || !bDirectReadback))
-			{
-				FailReduction(TEXT("Collecting foreground, background and selective masks in one scene traversal requires the editor D3D12 HitProxy view with immediate submission."));
-				return;
-			}
 #if WITH_EDITOR
-			if (bCombinedView && !bPreparedSectionShaders)
-			{
-				PrepareSectionShaders();
-				bPreparedSectionShaders = true;
-			}
 			auto* EditorSettings = GetMutableDefault<UEditorPerProjectUserSettings>();
 			const bool bPreviousAllowSelectTranslucent = EditorSettings->bAllowSelectTranslucent;
 			ON_SCOPE_EXIT { EditorSettings->bAllowSelectTranslucent = bPreviousAllowSelectTranslucent; };
-			EditorSettings->bAllowSelectTranslucent = !bCombinedView;
 #endif
-			CurrentPassIndex = bCombinedView ? 1 : 0;
-			RenderDataIdentifier.SubResourceName = bCombinedView ? BackgroundPassName : ForegroundPassName;
-			const double RenderSubmitStartSeconds = FPlatformTime::Seconds();
-			if (bDirectReadback && bDetailedTiming && !InTimeData.bDiscardOutput)
+			auto RenderPass = [&](int32 Pass)
 			{
-				const TCHAR* Stage = bCombinedView ? TEXT("Combined") : TEXT("Foreground");
-				ENQUEUE_RENDER_COMMAND(BeginMovieGraphMaskGPUTime)(
-					[Resources = GPU.Resources, Stage, Frame = InTimeData.OutputFrameNumber, Temporal = InTimeData.TemporalSampleIndex](FRHICommandListImmediate& Cmd)
-					{ Resources->BeginTiming(Cmd, Stage, Frame, Temporal); });
-			}
-			FMovieGraphDeferredPass::Render(InFrameTraversalContext, InTimeData);
-			if (bDirectReadback && bDetailedTiming && !InTimeData.bDiscardOutput)
+				CurrentPassIndex = Pass;
+				RenderDataIdentifier.SubResourceName = GetMaskPassName(Pass);
+#if WITH_EDITOR
+				EditorSettings->bAllowSelectTranslucent = Pass != 1;
+#endif
+				const double Start = FPlatformTime::Seconds();
+				const bool bTimeGPU = bDirectReadback && bDetailedTiming && !InTimeData.bDiscardOutput;
+				if (bTimeGPU)
+				{
+					const TCHAR* Stage = Pass == 0 ? TEXT("Foreground") : Pass == 1 ? TEXT("OpaqueOnly") : TEXT("NativeSelective");
+					ENQUEUE_RENDER_COMMAND(BeginMovieGraphMaskGPUTime)(
+						[Resources = GPU.Resources, Stage, Frame = InTimeData.OutputFrameNumber, Temporal = InTimeData.TemporalSampleIndex](FRHICommandListImmediate& Cmd)
+						{ Resources->BeginTiming(Cmd, Stage, Frame, Temporal); });
+				}
+				FMovieGraphDeferredPass::Render(InFrameTraversalContext, InTimeData);
+				if (bTimeGPU)
+				{
+					ENQUEUE_RENDER_COMMAND(EndMovieGraphMaskGPUTime)([Resources = GPU.Resources](FRHICommandListImmediate& Cmd)
+					{ Resources->EndTiming(Cmd); });
+				}
+				if (Pass == 0 || bDetailedTiming)
+				{
+					UE_LOG(LogMovieGraphCustomMaskGPU, Display,
+						TEXT("[CustomMaskPerf] Stage=RenderPassSubmit layer=%s camera=%s shotIndex=%d/%d frame=%d temporal=%d/%d spatial=%d/%d pass=%d submitCpuMs=%.3f"),
+						*LayerData.LayerName, *LayerData.CameraName, InFrameTraversalContext.ShotIndex + 1, InFrameTraversalContext.ShotCount,
+						InTimeData.OutputFrameNumber, InTimeData.TemporalSampleIndex, InTimeData.TemporalSampleCount,
+						InTimeData.SpatialSampleIndex, InTimeData.SpatialSampleCount, Pass, (FPlatformTime::Seconds() - Start) * 1000.);
+				}
+			};
+
+			bCapturedSelectives = false;
+			RenderPass(0);
+			if (!HitProxyCache->bBuilt && !bSelectiveReadbackFailed) { RefreshHitProxyCache(InTimeData); }
+			if (bSelectiveReadbackFailed) { return; }
+			EnsurePassPlan();
+			for (int32 Pass : PassPlan->RequiredPasses)
 			{
-				ENQUEUE_RENDER_COMMAND(EndMovieGraphMaskGPUTime)([Resources = GPU.Resources](FRHICommandListImmediate& Cmd)
-				{ Resources->EndTiming(Cmd); });
+				if (Pass == 0 || (Pass >= 2 && bCapturedSelectives)) { continue; }
+				RenderPass(Pass);
+				if (bSelectiveReadbackFailed) { return; }
 			}
-			UE_LOG(LogMovieGraphCustomMaskGPU, Display,
-				TEXT("[CustomMaskPerf] Stage=RenderPassSubmit layer=%s camera=%s shotIndex=%d/%d frame=%d temporal=%d/%d spatial=%d/%d pass=%d submitCpuMs=%.3f"),
-				*LayerData.LayerName, *LayerData.CameraName,
-				InFrameTraversalContext.ShotIndex + 1, InFrameTraversalContext.ShotCount,
-				InTimeData.OutputFrameNumber, InTimeData.TemporalSampleIndex,
-				InTimeData.TemporalSampleCount, InTimeData.SpatialSampleIndex,
-				InTimeData.SpatialSampleCount, CurrentPassIndex,
-				(FPlatformTime::Seconds() - RenderSubmitStartSeconds) * 1000.0);
-			if (bSelectiveReadbackFailed) { return; }
-			if (!HitProxyCache->bBuilt) { RefreshHitProxyCache(InTimeData); }
-			if (bSelectiveReadbackFailed) { return; }
 			if (!InTimeData.bDiscardOutput) { ++TransferStats.Samples; }
 			MaintainRenderTargets(InTimeData, false);
 			if (InTimeData.bIsLastTemporalSampleForFrame && !InTimeData.bDiscardOutput && !bSelectiveReadbackFailed)
@@ -4152,13 +3957,11 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				const double IntervalMs = LastFrameSubmitted > 0. ? (Now - LastFrameSubmitted) * 1000. : -1.;
 				LastFrameSubmitted = Now;
 				DirectReadbacks.ReportCapacityWaits(StatsFrame);
-				UE_LOG(LogMovieGraphCustomMaskGPU, Display, TEXT("[CustomMaskGPU] Stage=SingleTraversal frame=%d complete=%d samples=%d translucentMeshDraws=%d peakPacketBytes=%llu"),
-					StatsFrame, TransferStats.SingleComplete, TransferStats.HitProxyDraws, TransferStats.SingleMeshDraws, TransferStats.SinglePacketPeak);
 				UE_LOG(LogMovieGraphCustomMaskGPU, Display,
-					TEXT("[CustomMaskPerf] Stage=FrameTransfer layer=%s camera=%s frame=%d readback=%s directReadbackSlots=%d copies=%d bytes=%lld sharedDrawsSaved=%d submitStalls=%d maxSubmitWaitMs=%.3f submitWaitMs=%.3f finalTemporalSubmitWaitMs=%.3f hitProxySignatureChecks=%d hitProxyCheckMs=%.3f hitProxyPublishMs=%.3f lookupUpdates=%d targetUpdates=%d selectiveDraws=0 totalHitProxyDraws=%d totalSamples=%d frameSubmitIntervalMs=%.3f"),
+					TEXT("[CustomMaskPerf] Stage=FrameTransfer layer=%s camera=%s frame=%d readback=%s directReadbackSlots=%d copies=%d bytes=%lld sharedDrawsSaved=%d submitStalls=%d maxSubmitWaitMs=%.3f submitWaitMs=%.3f finalTemporalSubmitWaitMs=%.3f hitProxySignatureChecks=%d hitProxyCheckMs=%.3f hitProxyPublishMs=%.3f lookupUpdates=%d targetUpdates=%d selectiveDraws=%d totalHitProxyDraws=%d totalSamples=%d frameSubmitIntervalMs=%.3f"),
 					*LayerData.LayerName, *LayerData.CameraName, StatsFrame, bDirectReadback ? TEXT("direct") : TEXT("portable"), DirectReadbacks.GetSlotCount(), TransferStats.Copies, TransferStats.Bytes,
 					TransferStats.SharedDrawsSaved, TransferStats.SubmitStalls, TransferStats.MaxSubmitWaitMs, TransferStats.SubmitWaitMs, TransferStats.SubmitWaitMs - WaitMsBeforeTemporal,
-					TransferStats.HitProxies.SignatureChecks, TransferStats.HitProxies.CheckMs, TransferStats.HitProxies.PublishMs, TransferStats.HitProxies.LookupUpdates, TransferStats.HitProxies.TargetUpdates, TransferStats.HitProxyDraws, TransferStats.Samples, IntervalMs);
+					TransferStats.HitProxies.SignatureChecks, TransferStats.HitProxies.CheckMs, TransferStats.HitProxies.PublishMs, TransferStats.HitProxies.LookupUpdates, TransferStats.HitProxies.TargetUpdates, TransferStats.SelectiveDraws, TransferStats.HitProxyDraws, TransferStats.Samples, IntervalMs);
 			}
 		}
 
@@ -4172,6 +3975,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			if (!InSample.TraversalContext.Time.bDiscardOutput)
 			{
 				++TransferStats.HitProxyDraws;
+				if (CurrentPassIndex >= 2) { ++TransferStats.SelectiveDraws; }
 			}
 			if (bDirectReadback && bDetailedTiming && !InSample.TraversalContext.Time.bDiscardOutput &&
 				InSample.TraversalContext.Time.SpatialSampleCount == 1 && InCameraInfo.TilingParams.TileCount == FIntPoint(1, 1))
@@ -4214,6 +4018,26 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			return GPU.Encoding.ToSharedRef();
 		}
 
+		virtual void ApplyMovieGraphOverridesToViewFamily(
+			TSharedRef<FSceneViewFamilyContext> InOutFamily,
+			const UE::MovieGraph::Rendering::FViewFamilyInitData& InInitData) const override
+		{
+			SelectiveLegacyPrimaryFraction.Reset();
+			if (CurrentPassIndex != 0 && bDirectReadback && !InInitData.TimeData.bDiscardOutput &&
+				!InOutFamily->GetScreenPercentageInterface())
+			{
+				// MovieGraph would install this same fixed driver. Set it here
+				// so the crop check knows the actual fraction it received.
+				// The ScreenPercentage flag only says scaling is supported,
+				// and a custom driver's reported upper bound can hide scaling.
+				const float Fraction = FLegacyScreenPercentageDriver::GetCVarResolutionFraction();
+				InOutFamily->SetScreenPercentageInterface(new FLegacyScreenPercentageDriver(*InOutFamily, Fraction));
+				SelectiveLegacyPrimaryFraction = FMath::Clamp(Fraction,
+					ISceneViewFamilyScreenPercentage::kMinResolutionFraction, ISceneViewFamilyScreenPercentage::kMaxResolutionFraction);
+			}
+			FMovieGraphDeferredPass::ApplyMovieGraphOverridesToViewFamily(InOutFamily, InInitData);
+		}
+
 		virtual void ApplyMovieGraphOverridesToSceneView(
 			TSharedRef<FSceneViewFamilyContext> InOutFamily,
 			const UE::MovieGraph::Rendering::FViewFamilyInitData&
@@ -4236,13 +4060,13 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				FMovieGraphSamplingParams& SamplingParams =
 					InCameraInfo.SamplingParams;
 			const auto& Tile = InCameraInfo.TilingParams;
-			const TCHAR* DrawName = bCombinedView ? TEXT("Combined") : TEXT("Foreground");
+			const FString DrawName = GetMaskPassName(CurrentPassIndex);
 			InOutFamily->ViewExtensions.Add(MakeShared<UE::MovieGraph::MaskGPU::FMaskSceneTraversalLog>(FString::Printf(
 				TEXT("frame=%d temporal=%d/%d spatial=%d/%d tile=%d,%d/%dx%d layer=%s camera=%s pass=%s discard=%d"),
 				InInitData.TimeData.OutputFrameNumber, SamplingParams.TemporalSampleIndex + 1, SamplingParams.TemporalSampleCount,
 				SamplingParams.SpatialSampleIndex + 1, SamplingParams.SpatialSampleCount, Tile.TileIndexes.X + 1, Tile.TileIndexes.Y + 1,
 				Tile.TileCount.X, Tile.TileCount.Y, *LayerData.LayerName, *LayerData.CameraName,
-				DrawName, InInitData.TimeData.bDiscardOutput)));
+				*DrawName, InInitData.TimeData.bDiscardOutput)));
 			const FCustomMaskJitter StableJitter =
 				GetStableGraphJitter(
 					InInitData.TimeData.RenderedFrameNumber,
@@ -4253,6 +4077,18 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 
 			FSceneView* View =
 				const_cast<FSceneView*>(InOutFamily->Views[0]);
+			if (CurrentPassIndex >= 2)
+			{
+				// Other translucent targets must not hide this Selective. Registered opaque
+				// components still write depth, and the render layer's allow-list still applies.
+				TSet<FPrimitiveComponentId> Targets = HitProxyCache->OpaquePrimitives;
+				for (const auto* Set : GetSelectiveTargetSets(PassPlan->SelectivePasses[CurrentPassIndex - 2]))
+				{
+					Targets.Append(*Set);
+				}
+				if (View->ShowOnlyPrimitives) { Targets = Targets.Intersect(*View->ShowOnlyPrimitives); }
+				View->ShowOnlyPrimitives = MoveTemp(Targets);
+			}
 			View->OverrideFrameIndexValue =
 				StableJitter.FrameIndex;
 
@@ -4305,58 +4141,12 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 					UE_LOG(LogMovieGraphCustomMaskGPU, Warning, TEXT("[CustomMaskGPU] Deferred lens: no matching deferred view on branch '%s', camera '%s', spatial/tile %d. Rendering baseline coverage for this sample."), *LayerData.BranchName.ToString(), *LayerData.CameraName, Index);
 				}
 			}
-			if (bCombinedView)
+			if (CurrentPassIndex == 1 && PassPlan->RequiredPasses.Last() >= 2 && CVarSceneSections.GetValueOnGameThread() && !bReferenceDraws)
 			{
-				const auto& Time = InInitData.TimeData;
-				auto Capture = MakeShared<FSectionCapture>();
-				Capture->ViewRect = FullRect;
-				const FIntPoint Offset = Tile.TileIndexes * Tile.TileSize - FIntPoint(int32(Tile.OverlapPad.X), int32(Tile.OverlapPad.Y));
-				Capture->ContentRect = GetMaskContentRect(MaskGeometry.UsesAperture() ? MaskGeometry.FullSize : PrevAccumulatorResolution,
-					FullRect.Size(), Offset, InCameraInfo);
-				if (Time.TemporalSampleIndex > 0 && !HitProxyCache->Registry.ChecksEachTemporal() && GPU.Encoding)
-				{
-					Capture->BaseBits = GPU.Encoding->Bits();
-				}
-				Capture->bNeedsSelectiveBlockers = CompiledMasks->ContainsByPredicate([](const FCompiledCustomMask& M) { return M.bIncludeBehindTranslucency && M.bUseSelectivePass; });
-				const uint64 Budget = DirectReadbacks.GetStagingBudget();
-				const uint64 Minimum = UE::MovieGraph::MaskGPU::SectionPacketBytes(Capture->MinimumSparseWords());
-				// A DXGI snapshot from an earlier sample can be stale after readbacks or an idle trim.
-				if (AdapterCaptureHeadroom < Minimum)
-				{
-					int64 Usage = -1, LocalBudget = -1;
-					QueryVideoMemory(Usage, LocalBudget);
-					if (Usage >= 0 && LocalBudget > 0)
-					{
-						AdapterCaptureHeadroom = uint64(FMath::Max<int64>(0, LocalBudget - Usage));
-					}
-				}
-				// The raster packet stays live while field batches are being reduced.
-				// Leave space for the output prefix, its source and a possible retry.
-				const uint64 TransferSpace = FMath::Min<uint64>(3 * Budget / 16, 4ull << 20);
-				Capture->AfterHistoryAndTransferBytes = Budget - FMath::Min(Budget, ReducedHistoryBytes + TransferSpace);
-				Capture->AdapterHeadroom = AdapterCaptureHeadroom == MAX_uint64 ? -1 : int64(AdapterCaptureHeadroom);
-				const uint64 Limit = FMath::Min(AdapterCaptureHeadroom, Capture->AfterHistoryAndTransferBytes);
-				Capture->QueueAvailableBytes = DirectReadbacks.AvailableCaptureBytes();
-				// The first sparse sample has no prior packet estimate. If copies alone
-				// would prevent even the smallest layout, reclaim their reservations now.
-				// Do not wait on a permanent history, texture-size or adapter limit.
-				uint64 Desired = FMath::Min(GPU.LastSparseBytes, Limit);
-				if (Capture->QueueAvailableBytes < Minimum && Minimum <= Limit && GetProxyPacketExtent(Capture->MinimumSparseWords()).X)
-				{
-					const int64 MaxWords = int64(UE::MovieGraph::MaskGPU::MaxProxyPacketWidth) * GMaxTextureDimensions;
-					const uint64 MaxPacket = UE::MovieGraph::MaskGPU::SectionPacketBytes(MaxWords);
-					Desired = GPU.LastSparseBytes ? FMath::Max(Desired, Minimum) : FMath::Min(Limit, MaxPacket);
-				}
-				if (Capture->QueueAvailableBytes < Desired && Limit >= Minimum)
-				{
-					ReserveReducedHistory(ReducedHistoryBytes + Desired);
-					Capture->QueueAvailableBytes = DirectReadbacks.AvailableCaptureBytes() + Desired;
-				}
-				Capture->AvailableBytes = FMath::Min(Capture->QueueAvailableBytes, Limit);
-				if (!GPU.Overflow) { GPU.Overflow = MakeShared<UE::MovieGraph::MaskGPU::FSectionOverflow>(); }
-				Capture->Overflow = GPU.Overflow;
-				GPU.Sections = Capture;
-				InOutFamily->ViewExtensions.Add(Capture);
+				const TCHAR* Reason = bVideoMemoryPressure ? TEXT("videoMemoryPressure") : !bShareViewTarget ? TEXT("viewTargetLayout") :
+					SamplingParams.SpatialSampleCount != 1 ? TEXT("spatialSamples") : CheckSelectiveCropView(*InOutFamily, *View, InCameraInfo, FullRect);
+				if (!Reason) { Reason = BeginSceneSections(*InOutFamily, *View, FullRect); }
+				if (Reason) { ReportSectionFallback(Reason, InInitData.TimeData); }
 			}
 		}
 
@@ -4373,7 +4163,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			{
 				// The physical surface key must never enter the accumulator pool, file
 				// routing or metadata payload. Each logical pass keeps its original identity.
-				InOutSampleState.TraversalContext.RenderDataIdentifier.SubResourceName = bCombinedView ? BackgroundPassName : ForegroundPassName;
+				InOutSampleState.TraversalContext.RenderDataIdentifier.SubResourceName = GetMaskPassName(CurrentPassIndex);
 			}
 			const FMovieGraphTimeStepData& TimeData =
 				InOutSampleState.TraversalContext.Time;
@@ -4553,7 +4343,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			const int64 ReserveBytes = FMath::Max<int64>(64ll << 20, int64(RecentTargetSize.X) * RecentTargetSize.Y * sizeof(FColor) * 4);
 			bVideoMemoryPressure = VideoBudgetBytes > 0 && VideoBytes >= 0 &&
 				VideoBudgetBytes - VideoBytes < (bVideoMemoryPressure ? 2 * ReserveBytes : ReserveBytes);
-			AdapterCaptureHeadroom = bVideoMemoryPressure ? uint64(FMath::Max<int64>(0, VideoBudgetBytes - VideoBytes)) : MAX_uint64;
 			if (bVideoMemoryPressure)
 			{
 				// Keep last frame's working set and every in-flight slot. Reclaim
@@ -5164,8 +4953,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			}
 		}
 
-		void CaptureReducedPass(int32 Pass, const TSharedRef<const FSelectionEncoding>& Encoding, TConstArrayView<FSectionPlane> Planes,
-			FUintVector2 SectionHashLayout = FUintVector2(0, 0), TSharedPtr<const UE::MovieGraph::MaskGPU::FSectionViewMapping> Mapping = {}) const
+		void CaptureReducedPass(int32 Pass, const TSharedRef<const FSelectionEncoding>& Encoding, TConstArrayView<FSectionPlane> Planes) const
 		{
 			const auto& Fields = ReducedFields->Passes[Pass];
 			if (Fields.Members.IsEmpty())
@@ -5245,13 +5033,13 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				}
 				ENQUEUE_RENDER_COMMAND(CaptureReducedMaskIDs)([Resources = GPU.Resources, History, Temporal = Stream ? 0 : ReducedJitter.Num() / 2 - 1,
 				                                               First = Stream ? 0 : Fields.First + I, N, Bits = Encoding->Bits(),
-				                                               Table = MoveTemp(Table), Visible, SectionHashLayout, Mapping, StageTable = MoveTemp(StageTable),
+				                                               Table = MoveTemp(Table), Visible, StageTable = MoveTemp(StageTable),
 				                                               StageFirst = StagePlanes.X >= 0 ? StagePlanes.X : StagePlanes.Y, StageCount](FRHICommandListImmediate& Cmd) {
 					const TConstArrayView<FUintVector4> Sections = Visible ? TConstArrayView<FUintVector4>(*Visible) : TConstArrayView<FUintVector4>();
-					UE::MovieGraph::MaskGPU::CaptureReducedFields(Cmd, *History, Temporal, First, N, Bits, Table, Sections, Resources->Packet, SectionHashLayout, Mapping.Get());
+					UE::MovieGraph::MaskGPU::CaptureReducedFields(Cmd, *History, Temporal, First, N, Bits, Table, Sections, Resources->Packet);
 					if (!StageTable.IsEmpty())
 					{
-						UE::MovieGraph::MaskGPU::CaptureReducedFields(Cmd, *History, Temporal, StageFirst, StageCount, Bits, StageTable, Sections, Resources->Packet, SectionHashLayout, Mapping.Get());
+						UE::MovieGraph::MaskGPU::CaptureReducedFields(Cmd, *History, Temporal, StageFirst, StageCount, Bits, StageTable, Sections, Resources->Packet);
 					}
 				});
 				if (Stream)
@@ -5346,62 +5134,36 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				    int32(FMath::DivideAndRoundUp(int64(P.Y) * ReducedTarget.Y, int64(Rect.Height()))));
 			};
 			ReducedRegion = FIntRect(ToOutput(Core), ToOutput(Core + Sample.UnpaddedTileSize));
-			ReducedJitter.Reset();
-			const auto Shift = Sample.OverlappedSubpixelShift;
-			const float X = FMath::Frac(Shift.X + .5), Y = FMath::Frac(Shift.Y + .5);
-			FVector4f Weights(X * Y, (1 - X) * Y, X * (1 - Y), (1 - X) * (1 - Y));
-			for (int32 C = 0; C < 4; ++C)
-				if (Weights[C] < SMALL_NUMBER)
-				{
-					Weights[C] = 0;
-				}
-			ReducedJitter.Add(Weights);
-			ReducedJitter.Emplace(float(Shift.X < .5), float(Shift.Y < .5), 0.f, 0.f);
+			if (CurrentPassIndex == 0 || ReducedFrame->bStreamFields)
+			{
+				ReducedJitter.Reset();
+				const auto Shift = Sample.OverlappedSubpixelShift;
+				const float X = FMath::Frac(Shift.X + .5), Y = FMath::Frac(Shift.Y + .5);
+				FVector4f Weights(X * Y, (1 - X) * Y, X * (1 - Y), (1 - X) * (1 - Y));
+				for (int32 C = 0; C < 4; ++C)
+					if (Weights[C] < SMALL_NUMBER)
+					{
+						Weights[C] = 0;
+					}
+				ReducedJitter.Add(Weights);
+				ReducedJitter.Emplace(float(Shift.X < .5), float(Shift.Y < .5), 0.f, 0.f);
+			}
 			auto Capture = CurrentPassIndex == 1 ? MoveTemp(GPU.Sections) : TSharedPtr<FSectionCapture>();
-			if (bCombinedView && !Capture) { FailSingleTraversal(TEXT("viewSkipped")); return; }
 			if (Capture)
 			{
 				WaitForSectionSubmission(Capture.ToSharedRef());
-				if (!Capture->Failure)
-				{
-					// A registry refresh can widen the palette after the opaque view. Never
-					// overwrite a section plane with a wider base than the raster reserved.
-					if (!Capture->Planes.IsEmpty() && Encoding->Bits() > Capture->BaseBits)
-					{
-						Capture->Failure = TEXT("singleTraversalIDWidth");
-					}
-					if (!ReducedFrame->bStreamFields && Capture->PacketBytes + ReducedHistoryBytes > DirectReadbacks.GetStagingBudget())
-					{
-						// A temporal is released after reduction. Stream its fields in batches
-						// when the visibility record needs more of the shared budget.
-						ReducedFrame->bStreamFields = true;
-						ReducedHistoryBytes = ReducedLensBytes;
-					}
-					if (Capture->PacketBytes + ReducedHistoryBytes > DirectReadbacks.GetStagingBudget())
-					{
-						Capture->Failure = TEXT("singleTraversalBudget");
-					}
-					else
-					{
-						ReserveReducedHistory(ReducedHistoryBytes + Capture->PacketBytes);
-						TransferStats.SinglePacketPeak = FMath::Max(TransferStats.SinglePacketPeak, Capture->PacketBytes);
-						TransferStats.SingleMeshDraws += Capture->Draws;
-						GPU.bUsedSparse |= Capture->HashLayout.Y != 0;
-						GPU.LastSparseBytes = Capture->HashLayout.Y ? Capture->PacketBytes : 0;
-					}
-				}
 				if (Capture->Failure)
 				{
-					FailSingleTraversal(Capture->Failure, Capture.Get());
-					return;
+					ReportSectionFallback(Capture->Failure, Sample.TraversalContext.Time);
+					Capture.Reset();
+					GPU.ActiveSectionBytes = 0;
+					ReserveReducedHistory(ReducedHistoryBytes);
 				}
 			}
-			const bool bUseSectionPacket = Capture && !Capture->Planes.IsEmpty();
-			TGuardValue<uint64> SectionWorkingSet(GPU.ActiveSectionBytes, Capture ? Capture->PacketBytes : 0);
-			const auto Extent = bUseSectionPacket ? Capture->Extent : GetProxyPacketExtent(int64(FMath::DivideAndRoundUp(Size.X, 32 / Encoding->Bits())) * Size.Y);
+			const auto Extent = Capture ? Capture->Extent : GetProxyPacketExtent(int64(FMath::DivideAndRoundUp(Size.X, 32 / Encoding->Bits())) * Size.Y);
 			ENQUEUE_RENDER_COMMAND(PackReducedMaskIDs)(
-			    [Resources = GPU.Resources, Source, Size, Extent, Encoding, Capture, bUseSectionPacket](FRHICommandListImmediate& Cmd) {
-				    if (bUseSectionPacket)
+			    [Resources = GPU.Resources, Source, Size, Extent, Encoding, Capture](FRHICommandListImmediate& Cmd) {
+				    if (Capture)
 				    {
 					    Resources->Packet = MoveTemp(Capture->Packet);
 				    }
@@ -5414,47 +5176,25 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			CaptureReducedPass(CurrentPassIndex, Encoding, {});
 			if (Capture)
 			{
-				RefreshSectionBindings(GetRenderer()->GetWorld());
-				const auto AddRoutes = [&](FPrimitiveComponentId Primitive, auto&& Visit)
-				{
-					const auto* Routes = HitProxyCache->OpaquePrimitives.Contains(Primitive) ? &GPU.SectionSelectives : GPU.SectionRoutes.Find(Primitive);
-					if (Routes) { for (int32 P : *Routes) { Visit(P); } }
-				};
-				for (auto& Plane : Capture->Planes)
-				{
-					Plane.Selection = HitProxyCache->Cache->Resolve(Plane.ProxyId);
-					Plane.Passes.Add(0);
-					AddRoutes(Plane.Primitive, [&](int32 Pass) { Plane.Passes.Add(Pass); });
-				}
-				for (auto Blocker : Capture->DrawnOpaque)
-				{
-					if (!HitProxyCache->OpaquePrimitives.Contains(Blocker))
-					{
-						FailSingleTraversal(TEXT("differentOpaqueBlockers"));
-						return;
-					}
-				}
-				CaptureReducedPass(0, Encoding, Capture->Planes, Capture->HashLayout, Capture->Mapping);
 				for (int32 Pass : PassPlan->RequiredPasses)
 					if (Pass >= 2)
 					{
-						CaptureReducedPass(Pass, Encoding, Capture->Planes, Capture->HashLayout, Capture->Mapping);
+						CaptureReducedPass(Pass, Encoding, Capture->Planes);
 						++TransferStats.SharedDrawsSaved;
 					}
+				bCapturedSelectives = true;
 				if (Sample.TraversalContext.Time.TemporalSampleIndex == 0)
 				{
-					UE_LOG(LogMovieGraphCustomMaskGPU, Display, TEXT("[CustomMaskGPU] Stage=ReducedSections frame=%d sectionDraws=%d planes=%d sparseSlots=%u remapped=%d"),
-					       Sample.TraversalContext.Time.OutputFrameNumber, Capture->Draws, Capture->Planes.Num(),
-					       Capture->HashLayout.Y, Capture->Mapping.IsValid());
+					UE_LOG(LogMovieGraphCustomMaskGPU, Display, TEXT("[CustomMaskGPU] Stage=ReducedSections frame=%d sectionDraws=%d planes=%d"),
+					       Sample.TraversalContext.Time.OutputFrameNumber, Capture->Draws, Capture->Planes.Num());
 				}
-				ReserveReducedHistory(ReducedHistoryBytes);
 				GPU.ActiveSectionBytes = 0;
-				if (bUseSectionPacket)
-				{
-					ENQUEUE_RENDER_COMMAND(ReleaseSingleTraversalPacket)([Resources = GPU.Resources](FRHICommandListImmediate&) { Resources->Packet.SafeRelease(); });
-				}
+				ReserveReducedHistory(ReducedHistoryBytes);
 			}
-			++TransferStats.SingleComplete;
+			if (!Capture && CurrentPassIndex != PassPlan->RequiredPasses.Last())
+			{
+				return;
+			}
 			const bool Last = Sample.bFetchFromAccumulator;
 			if (!Last && ReducedJitter.Num() / 2 < BatchLimit)
 			{
@@ -5481,9 +5221,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			if (CurrentLens) { ReducedHistory.Reset(); }
 			if (Last)
 			{
-				if (GPU.bUsedSparse) { QueueSparseSectionValidation(); }
-				GPU.Overflow.Reset();
-				GPU.bUsedSparse = false;
 				ReducedFrame->Complete();
 				ReducedFrame.Reset();
 				ReducedHistory.Reset();
@@ -5508,142 +5245,287 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 
 		struct FGPUState
 		{
-			TSharedPtr<UE::MovieGraph::MaskGPU::FSectionOverflow> Overflow;
-			bool bUsedSparse = false;
-			uint64 LastSparseBytes = 0;
-			uint64 ActiveSectionBytes = 0;
 			TSharedPtr<FSectionCapture> Sections;
 			TSharedPtr<const FCustomMaskHitProxyLookup> SectionLookup;
 			uint64 SectionRevision = 0;
+			uint64 ActiveSectionBytes = 0;
 			TWeakObjectPtr<UWorld> SectionWorld;
-			TArray<int32> SectionSelectives;
-			TMap<FPrimitiveComponentId, TArray<int32>> SectionRoutes;
+			TArray<FSectionPlane> SectionBindings;
+			TSharedPtr<const TSet<FPrimitiveComponentId>> OpaquePrimitives;
+			FString LastSectionFallback;
 			TSharedPtr<FGPUMaskResources> Resources;
 			TSharedPtr<const FCustomMaskHitProxyLookup> EncodedLookup;
 			TSharedPtr<const FSelectionEncoding> Encoding;
 			bool bReportedLargeLookup = false;
 		};
 		mutable FGPUState GPU;
-		void FailSingleTraversal(const TCHAR* Reason, const FSectionCapture* Capture = nullptr) const
+		mutable bool bCapturedSelectives = false;
+		bool bReferenceDraws = false;
+		mutable TOptional<float> SelectiveLegacyPrimaryFraction;
+
+		const TCHAR* CheckSelectiveViewResolution(const FSceneViewFamily& Family, const FSceneView& View) const
 		{
-			const FStringView Code(Reason);
-			const TCHAR* Detail = Reason;
-			if (Code == TEXTVIEW("differentOpaqueBlockers")) { Detail = TEXT("Selective excludes an opaque occluder already written to the shared depth. The surface behind that occluder is absent from this view."); }
-			else if (Code == TEXTVIEW("viewOverlayElements")) { Detail = TEXT("This view draws editor foreground elements with priority independent of depth. Their original hit priority is unavailable in the final opaque depth."); }
-			else if (Code == TEXTVIEW("opaqueDepthExtent") || Code == TEXTVIEW("viewSkipped")) { Detail = TEXT("The renderer did not supply a matching, single-sample opaque depth surface for this mask view."); }
-			else if (Code == TEXTVIEW("sectionVertexFactory") || Code == TEXTVIEW("naniteSection")) { Detail = TEXT("This translucent geometry uses a rasterizer or vertex factory for which the plugin has no fragment collection shader."); }
-			else if (Code == TEXTVIEW("perVertexOrInstanceHitProxy")) { Detail = TEXT("The mesh assigns IDs per vertex or instance. This collector stores the ID of a mesh section and cannot distinguish those IDs."); }
-			else if (Code == TEXTVIEW("perInstanceLODRange")) { Detail = TEXT("The mesh selects a per-instance LOD range."); }
-			else if (Code == TEXTVIEW("sectionPixelMaterialShader")) { Detail = TEXT("The material HitProxy section shaders are unavailable for this vertex factory."); }
-			else if (Code == TEXTVIEW("displacedSectionShader") || Code == TEXTVIEW("sectionShader") || Code == TEXTVIEW("materialUnavailable")) { Detail = TEXT("The current geometry/material has no published collection shader for this vertex factory."); }
-			else if (Code == TEXTVIEW("singleTraversalBudget")) { Detail = TEXT("The opaque IDs, minimum visibility storage and active effect buffers do not fit the available mask budget."); }
-			else if (Code == TEXTVIEW("sectionKeyRange") || Code == TEXTVIEW("sectionTextureExtent")) { Detail = TEXT("The section addresses exceed the collector's texture or 32-bit key range."); }
-			Combination->bInvalidReadback.Store(true);
-			FString Message = FString::Printf(TEXT("One scene traversal could not produce a complete mask: %s (reason=%s, denseBytes=%llu, availableBytes=%llu)."),
-				Detail, Reason, Capture ? Capture->DenseBytes : 0, Capture ? Capture->AvailableBytes : 0);
-			if (Capture && Code == TEXTVIEW("singleTraversalBudget"))
+			if (!Family.SupportsScreenPercentage())
 			{
-				Message += FString::Printf(TEXT(" stage=%s budgetBytes=%llu queueAvailableBytes=%llu afterHistoryAndTransferBytes=%llu adapterHeadroomBytes=%lld minimumSparseBytes=%llu packetBytes=%llu historyBytes=%llu denseFitsTexture=%d"),
-					Capture->PacketBytes ? TEXT("reduction") : TEXT("layout"), DirectReadbacks.GetStagingBudget(), Capture->QueueAvailableBytes,
-					Capture->AfterHistoryAndTransferBytes, Capture->AdapterHeadroom, UE::MovieGraph::MaskGPU::SectionPacketBytes(Capture->MinimumSparseWords()),
-					Capture->PacketBytes, ReducedHistoryBytes, int32(Capture->bDenseExtentFits));
+				// The renderer uses the unscaled rect directly in this case.
+				return nullptr;
 			}
-			FailReduction(*Message);
+
+#if !UE_BUILD_SHIPPING
+			// The renderer can replace the driver or secondary scale after
+			// these hooks when its debug overrides are enabled.
+			static const IConsoleVariable* TestPrimary = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Test.DynamicResolutionHell"));
+			static const IConsoleVariable* TestSecondary = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Test.SecondaryUpscaleOverride"));
+			if ((TestPrimary && TestPrimary->GetInt() != 0) || (TestSecondary && TestSecondary->GetInt() > 0))
+			{
+				return TEXT("resolutionTestOverride");
+			}
+#endif
+			if (Family.SecondaryViewFraction != 1.f)
+			{
+				return TEXT("secondaryViewScale");
+			}
+			if (View.SceneViewInitOptions.OverscanResolutionFraction != 1.f)
+			{
+				return TEXT("overscanViewScale");
+			}
+			// Match the per-view override before the family driver. Extensions
+			// may choose an unknown real fraction; only 1x is safe to crop.
+			const float OverrideFraction = View.SceneViewInitOptions.OverridePrimaryResolutionFraction;
+			const float PrimaryFraction = OverrideFraction > 0.f ? OverrideFraction
+				: Family.EngineShowFlags.ScreenPercentage ? SelectiveLegacyPrimaryFraction.Get(-1.f) : 1.f;
+			if (PrimaryFraction < 0.f)
+			{
+				return TEXT("primaryScaleUnknown");
+			}
+			return PrimaryFraction == 1.f ? nullptr : TEXT("primaryViewScale");
 		}
 
-		void QueueSparseSectionValidation() const
+		const TCHAR* CheckSelectiveCropView(const FSceneViewFamily& Family, const FSceneView& View,
+			const UE::MovieGraph::DefaultRenderer::FCameraInfo& Camera, const FIntRect& FullRect) const
 		{
-			// Gate frame publication on the same FIFO and pending counter as image
-			// packets. No GPU fence wait on either producer thread.
-			const FIntRect Word(0, 0, 1, 1);
-			auto Copy = MakeReducedCopy(Word, {}, 0, {});
-			Copy->bSectionCapacityCheck = true;
-			const double Wait = DirectReadbacks.ReserveSubmission(Word.Size());
-			RecordReadbackWait(Wait);
-			++TransferStats.Copies;
-			TransferStats.Bytes += sizeof(uint32);
-			ENQUEUE_RENDER_COMMAND(CheckMaskSectionCapacity)([State = GPU.Overflow, Queue = &DirectReadbacks, Resources = GPU.Resources,
-				Sample = ReducedFrame->Sample.ToSharedRef(), Copy, Word, Wait](FRHICommandListImmediate& Cmd)
+			if (Camera.TilingParams.TileCount != FIntPoint(1, 1) || Camera.TilingParams.TileIndexes != FIntPoint::ZeroValue ||
+				Camera.TilingParams.OverlapPad != FVector2f::ZeroVector || Camera.TilingParams.TileSize != FullRect.Size())
 			{
-				Queue->Enqueue(Cmd, State->Flag->GetRHI(), Word, Wait, 0., Sample, Copy, *Resources);
-			});
-			bUsedDirectReadback = true;
-		}
-#if WITH_EDITOR
-		bool bPreparedSectionShaders = false;
-		void PrepareSectionShaders()
-		{
-			// Prepare loaded material resources before the first view. Publishing a
-			// shader map inside a temporal could invalidate its frozen HitProxy IDs.
-			using UE::MovieGraph::MaskGPU::FSectionVS;
-			using UE::MovieGraph::MaskGPU::FSectionPS;
-			const double Start = FPlatformTime::Seconds();
-			TArray<FMaterial*> Compiling;
-			TSet<FMaterial*> Visited;
-			TArray<const FVertexFactoryType*> Factories;
-			for (TLinkedList<FVertexFactoryType*>::TIterator It(FVertexFactoryType::GetTypeList()); It; It.Next())
-			{
-				if (UE::MovieGraph::MaskGPU::SupportsSectionFactory(**It)) { Factories.Add(*It); }
+				return TEXT("tiled");
 			}
-			for (TObjectIterator<UMaterialInterface> It; It; ++It)
+			if (Family.Views.Num() != 1 || View.UnscaledViewRect != FullRect)
 			{
-				FMaterial* Material = It->GetMaterialResource(GMaxRHIShaderPlatform);
-				if (!Material || Visited.Contains(Material)) { continue; }
-				Visited.Add(Material);
-				if (!Material->GetGameThreadShaderMap() || !IsTranslucentBlendMode(*Material)) { continue; }
-				const bool bDisplaced = Material->MaterialModifiesMeshPosition_GameThread();
-				const bool bPixelMaterial = UE::MovieGraph::MaskGPU::NeedsSectionPixelMaterial(*Material, bDisplaced, Material->MaterialUsesPixelDepthOffset_GameThread());
-				if (!bDisplaced && !bPixelMaterial) { continue; }
-				UE::MovieGraph::MaskGPU::FSectionPermutation Permutation;
-				Permutation.Set<UE::MovieGraph::MaskGPU::FEvaluateSectionMaterial>(bPixelMaterial);
-				const int32 PermutationId = Permutation.ToDimensionValueId();
-				FMaterialShaderTypes Types;
-				Types.AddShaderType<FSectionVS>(PermutationId);
-				if (bPixelMaterial) { Types.AddShaderType<FSectionPS>(PermutationId); }
-				for (const auto* Factory : Factories)
+				return TEXT("viewRect");
+			}
+			if (const TCHAR* Failure = CheckSelectiveViewResolution(Family, View))
+			{
+				return Failure;
+			}
+			if (Family.EngineShowFlags.PathTracing || IsTemporalAccumulationBasedMethod(View.AntiAliasingMethod))
+			{
+				return TEXT("renderMode");
+			}
+			return MayDistortHitProxies(Family, View, Camera.ViewActor) ? TEXT("lensDistortion") : nullptr;
+		}
+
+		struct FComponentProjection
+		{
+			FVector2D Min, Max;
+			const TCHAR* Failure = nullptr;
+			bool bBehindEye = false;
+		};
+		FComponentProjection ProjectComponent(const FSectionPlane& Section, const FSceneView& View) const
+		{
+			// Seed with real projected corners. Seeding at the viewport edges
+			// creates a fictitious one-pixel sliver for entirely offscreen meshes.
+			FVector2D Min = FVector2D::ZeroVector, Max = FVector2D::ZeroVector;
+			int32 FrontCorners = 0;
+			const UPrimitiveComponent* Primitive = Section.Component.Get();
+			// Exact static mesh components have an asset-space bound.
+			// Skinned, instanced, or otherwise deformed geometry needs
+			// the original full readback until it has a proven bound.
+			if (!Primitive || !Primitive->IsRegistered() || Primitive->GetPrimitiveSceneId() != Section.Primitive)
+			{
+				return { {}, {}, TEXT("stalePrimitive") };
+			}
+			if (Primitive->GetClass() != UStaticMeshComponent::StaticClass())
+			{
+				return { {}, {}, TEXT("nonStaticMeshComponent") };
+			}
+			const auto* Component = CastChecked<UStaticMeshComponent>(Primitive);
+			TArray<TObjectPtr<UMaterialInterface>> Overlays;
+			Component->GetMaterialSlotsOverlayMaterial(Overlays);
+			if (Component->GetOverlayMaterial() || Overlays.ContainsByPredicate([](const auto& Material) { return Material != nullptr; }))
+			{
+				return {{}, {}, TEXT("overlayMaterial")};
+			}
+			// The HitProxy vertex shader applies the camera's first-person
+			// transform after WPO. World bounds cannot certify a pixel crop.
+			if (Component->FirstPersonPrimitiveType == EFirstPersonPrimitiveType::FirstPerson)
+			{
+				return { {}, {}, TEXT("firstPersonTransform") };
+			}
+			const UStaticMesh* Mesh = Component->GetStaticMesh();
+			if (!Mesh)
+			{
+				return { {}, {}, TEXT("missingMesh") };
+			}
+			if (Component->HasValidNaniteData())
+			{
+				return { {}, {}, TEXT("nanite") };
+			}
+			const int32 NumMaterials = Component->GetNumMaterials();
+			for (int32 Index = 0; Index < NumMaterials; ++Index)
+			{
+				const UMaterialInterface* Material = Component->GetMaterial(Index);
+				if (!Material)
 				{
-					const auto* Map = Material->GetGameThreadShaderMap();
-					const auto* MeshMap = Map ? Map->GetMeshShaderMap(Factory) : nullptr;
-					if (!MeshMap || (MeshMap->GetShader(&FSectionVS::GetStaticType(), PermutationId) &&
-						(!bPixelMaterial || MeshMap->GetShader(&FSectionPS::GetStaticType(), PermutationId)))) { continue; }
-					FMaterialShaders Available;
-					if (!Material->TryGetShaders(Types, Factory, Available)) { Compiling.AddUnique(Material); }
+					return { {}, {}, TEXT("missingMaterial") };
+				}
+				const FMaterialRelevance Relevance = Material->GetRelevance_Concurrent(View.Family->GetShaderPlatform());
+				if (Relevance.bUsesWorldPositionOffset || Relevance.bUsesDisplacement)
+				{
+					return { {}, {}, TEXT("displacedMaterial") };
 				}
 			}
-			if (!Compiling.IsEmpty())
+			// The renderer may expand culling bounds by an arbitrary BoundsScale.
+			// Project the built mesh in local space so rotation does not enlarge an
+			// intermediate world AABB. Culling and component bounds stay untouched.
+			const FStaticMeshRenderData* Data = Mesh->GetRenderData();
+			if (!Data) { return {{}, {}, TEXT("missingRenderBounds")}; }
+			const FBox Bounds = Data->Bounds.GetBox();
+			const FTransform Transform = Component->GetComponentTransform();
+			for (int32 Corner = 0; Corner < 8; ++Corner)
 			{
-				FMaterial::FinishCompilation(TEXT("MovieGraph HitProxy section materials"), Compiling);
-				FlushRenderingCommands();
-				UE_LOG(LogMovieGraphCustomMaskGPU, Display, TEXT("[CustomMaskGPU] Stage=SectionShaderPreparation materials=%d ms=%.3f"),
-					Compiling.Num(), (FPlatformTime::Seconds() - Start) * 1000.);
+				const FVector Position(Corner & 1 ? Bounds.Max.X : Bounds.Min.X,
+					Corner & 2 ? Bounds.Max.Y : Bounds.Min.Y, Corner & 4 ? Bounds.Max.Z : Bounds.Min.Z);
+				FVector2D Pixel;
+				const FVector4 Clip = View.WorldToScreen(Transform.TransformPosition(Position));
+				if (Clip.ContainsNaN() || FMath::Abs(Clip.W) <= UE_KINDA_SMALL_NUMBER) { return {{}, {}, TEXT("projection")}; }
+				// ScreenToPixel accepts negative W for editor manipulators. Such
+				// coordinates cannot bound triangles crossing the perspective eye plane.
+				if (Clip.W < 0.) { continue; }
+				if (!View.ScreenToPixel(Clip, Pixel) || Pixel.ContainsNaN()) { return {{}, {}, TEXT("projection")}; }
+				if (++FrontCorners == 1) { Min = Max = Pixel; continue; }
+				Min.X = FMath::Min(Min.X, Pixel.X);
+				Min.Y = FMath::Min(Min.Y, Pixel.Y);
+				Max.X = FMath::Max(Max.X, Pixel.X);
+				Max.Y = FMath::Max(Max.Y, Pixel.Y);
+			}
+			// W is affine across the undeformed asset box. All eight corners
+			// strictly behind the eye certify zero coverage; a straddling box
+			// must go through an independent draw with full coverage data.
+			if (!FrontCorners) { return {{}, {}, nullptr, true}; }
+			if (FrontCorners != 8) { return {{}, {}, TEXT("projection")}; }
+			return {Min, Max};
+		}
+
+		void ReportSectionFallback(const TCHAR* Reason, const FMovieGraphTimeStepData& Time) const
+		{
+			if (GPU.LastSectionFallback != Reason || bDetailedTiming)
+			{
+				UE_LOG(LogMovieGraphCustomMaskGPU, Display, TEXT("[CustomMaskGPU] Stage=SectionFallback frame=%d temporal=%d reason=%s"),
+					Time.OutputFrameNumber, Time.TemporalSampleIndex, Reason);
+				GPU.LastSectionFallback = Reason;
 			}
 		}
-#endif
-		bool bNeedsBackground = false;
-		bool bCombinedView = false;
+
 		void RefreshSectionBindings(UWorld* World) const
 		{
-			auto& Selectives = GPU.SectionSelectives;
-			auto& Routes = GPU.SectionRoutes;
-			if (GPU.SectionLookup != HitProxyCache->Cache || GPU.SectionRevision != HitProxyCache->TargetRevision || GPU.SectionWorld != World)
+			if (GPU.SectionLookup == HitProxyCache->Cache && GPU.SectionRevision == HitProxyCache->TargetRevision && GPU.SectionWorld == World) { return; }
+			GPU.SectionLookup = HitProxyCache->Cache;
+			GPU.SectionRevision = HitProxyCache->TargetRevision;
+			GPU.SectionWorld = World;
+			GPU.SectionBindings.Reset();
+			GPU.OpaquePrimitives = MakeShared<TSet<FPrimitiveComponentId>>(HitProxyCache->OpaquePrimitives);
+			TArray<int32> Selectives;
+			TMap<FPrimitiveComponentId, TArray<int32>> Routes;
+			for (const int32 Pass : PassPlan->RequiredPasses)
 			{
-				GPU.SectionLookup = HitProxyCache->Cache;
-				GPU.SectionRevision = HitProxyCache->TargetRevision;
-				GPU.SectionWorld = World;
-				Selectives.Reset();
-				Routes.Reset();
-				for (const int32 Pass : PassPlan->RequiredPasses)
+				if (Pass < 2) { continue; }
+				Selectives.Add(Pass);
+				for (const auto* Set : GetSelectiveTargetSets(PassPlan->SelectivePasses[Pass - 2]))
 				{
-					if (Pass < 2) { continue; }
-					Selectives.Add(Pass);
-					for (const auto* Set : GetSelectiveTargetSets(PassPlan->SelectivePasses[Pass - 2]))
-					{
-						for (const auto Id : *Set) { Routes.FindOrAdd(Id).AddUnique(Pass); }
-					}
+					for (const auto Id : *Set) { Routes.FindOrAdd(Id).AddUnique(Pass); }
 				}
+			}
+			TMap<uint64, int32> PlaneForBinding;
+			for (const auto& Slot : HitProxyCache->GetSlots())
+			{
+				const auto& Source = HitProxyCache->Sources[Slot.Source];
+				if (!(Source.BaseId & TranslucentStencilFlag) || !Source.Primitive.IsValid()) { continue; }
+				const auto* Component = Source.Binding.Component.Get();
+				if (!Component || Component->GetWorld() != World) { continue; }
+				// Aliases with the same primitive and immutable selection have the
+				// same visibility route and identical membership in every RGB mask.
+				const uint64 Key = (uint64(Source.Primitive.PrimIDValue) << 16) | Source.Selection;
+				if (const int32* Existing = PlaneForBinding.Find(Key))
+				{
+					GPU.SectionBindings[*Existing].Aliases.Add(Slot.Index);
+					continue;
+				}
+				// Native Selective shows complete opaque components. A translucent
+				// material section of such a component therefore blocks every route.
+				const auto* Passes = HitProxyCache->OpaquePrimitives.Contains(Source.Primitive) ? &Selectives : Routes.Find(Source.Primitive);
+				if (!Passes) { continue; }
+				const int32 Index = GPU.SectionBindings.Add({Source.Primitive, Slot.Index, {}, *Passes});
+				GPU.SectionBindings[Index].Selection = Source.Selection;
+				GPU.SectionBindings[Index].Component = Component;
+				PlaneForBinding.Add(Key, Index);
 			}
 		}
 
+		const TCHAR* BeginSceneSections(FSceneViewFamily& Family, const FSceneView& View, FIntRect Full) const
+		{
+			if (!HitProxyCache->Cache) { return TEXT("missingIDTable"); }
+			const auto Encoding = GetSelectionEncoding(HitProxyCache->Cache);
+			if (Encoding->Table.IsEmpty()) { return TEXT("IDTableSize"); }
+			RefreshSectionBindings(Family.Scene->GetWorld());
+			auto Capture = MakeShared<FSectionCapture>();
+			bool bAttached = false;
+			ON_SCOPE_EXIT { if (!bAttached) { Capture->Submitted.Trigger(); } };
+			Capture->ViewRect = Full;
+			Capture->OpaquePrimitives = GPU.OpaquePrimitives;
+			Capture->ResolveSelection = [Lookup = HitProxyCache->Cache](int32 ID) { return Lookup->Resolve(ID); };
+			TMap<FPrimitiveComponentId, FIntRect> Rects;
+			for (const auto& Source : GPU.SectionBindings)
+			{
+				if (View.HiddenPrimitives.Contains(Source.Primitive) ||
+					(View.ShowOnlyPrimitives && !View.ShowOnlyPrimitives->Contains(Source.Primitive))) { continue; }
+				FIntRect* Rect = Rects.Find(Source.Primitive);
+				if (!Rect)
+				{
+					const auto Projection = ProjectComponent(Source, View);
+					if (Projection.Failure && FCString::Strcmp(Projection.Failure, TEXT("projection")) != 0) { return Projection.Failure; }
+					FIntRect Bounds = Full;
+					if (!Projection.Failure)
+					{
+						const auto Clamp = [](double V, int32 End) { return FMath::Clamp(V, 0., double(End)); };
+						Bounds = Projection.bBehindEye ? FIntRect(0,0,0,0) : FIntRect(
+							FMath::FloorToInt(Clamp(Projection.Min.X-2, Full.Max.X)), FMath::FloorToInt(Clamp(Projection.Min.Y-2, Full.Max.Y)),
+							FMath::CeilToInt(Clamp(Projection.Max.X+2, Full.Max.X)), FMath::CeilToInt(Clamp(Projection.Max.Y+2, Full.Max.Y)));
+					}
+					Rect = &Rects.Add(Source.Primitive, Bounds);
+				}
+				if (Rect->IsEmpty()) { continue; }
+				Capture->Planes.Add_GetRef(Source).Rect = *Rect;
+				if (Capture->Planes.Num() > 512) { return TEXT("sectionPlanSize"); }
+			}
+			const int64 BaseWords = int64(FMath::DivideAndRoundUp(Full.Width(), 32 / Encoding->Bits())) * Full.Height();
+			int64 DepthWords = 0;
+			const int64 Words = UE::MovieGraph::MaskGPU::LayoutSectionPlanes(Capture->Planes, BaseWords, DepthWords);
+			Capture->Extent = GetProxyPacketExtent(Words);
+			Capture->DepthExtent = GetProxyPacketExtent(FMath::Max<int64>(1, DepthWords));
+			if (!Capture->Extent.X || !Capture->DepthExtent.X) { return TEXT("sectionTextureExtent"); }
+			const uint64 PacketCharge = FCustomMaskDirectReadbackQueue::StagingCharge(Capture->Extent);
+			const uint64 WorkingSet = PacketCharge + FCustomMaskDirectReadbackQueue::StagingCharge(Capture->DepthExtent);
+			if (ReducedHistoryBytes + WorkingSet + PacketCharge > DirectReadbacks.GetStagingBudget())
+			{
+				return TEXT("sectionPacketBudget");
+			}
+			ReserveReducedHistory(ReducedHistoryBytes + WorkingSet);
+			GPU.ActiveSectionBytes = WorkingSet;
+			GPU.Sections = Capture;
+			Family.ViewExtensions.Add(Capture);
+			bAttached = true;
+			return nullptr;
+		}
 		TArray<FMovieGraphRenderDataIdentifier>
 			RenderDataIdentifiers;
 		TSharedPtr<const TArray<FCompiledCustomMask>> CompiledMasks;
@@ -5669,8 +5551,7 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		// overlap; these byte counts can be compared without detailed timing.
 		struct FFrameTransferStats
 		{
-			int32 SingleComplete = 0, SingleMeshDraws = 0;
-			uint64 SinglePacketPeak = 0;
+			int32 SelectiveDraws = 0;
 			int64 Bytes = 0;
 			int32 Copies = 0, SubmitStalls = 0, SharedDrawsSaved = 0;
 			FCustomMaskCacheStats HitProxies;
@@ -5683,7 +5564,6 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 		mutable uint64 PeakSampledRAM = 0;
 		mutable int64 PeakSampledVRAM = -1;
 		mutable bool bVideoMemoryPressure = false;
-		mutable uint64 AdapterCaptureHeadroom = MAX_uint64;
 		mutable TOptional<int32> LastMemorySampleFrame;
 		bool bAllowViewTargetReuse = false;
 		bool bShareViewTarget = false;

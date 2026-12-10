@@ -85,6 +85,7 @@ THIRD_PARTY_INCLUDES_END
 #include "PrimitiveSceneProxy.h"
 #include "SimpleMeshDrawCommandPass.h"
 #include "StaticMeshBatch.h"
+#include "SystemTextures.h"
 #include "Editor/EditorPerProjectUserSettings.h"
 #endif
 
@@ -163,6 +164,7 @@ namespace UE::MovieGraph::MaskGPU
 		FIntPoint Extent{};
 		TArray<FSectionPlane> Planes;
 		bool bNeedsSelectiveBlockers = true;
+		bool bReadsOpaqueDepth = false;
 		int32 BaseBits = 16;
 		uint64 AvailableBytes = 0;
 		uint64 PacketBytes = 0;
@@ -182,6 +184,7 @@ namespace UE::MovieGraph::MaskGPU
 	BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FSectionUniforms, )
 		SHADER_PARAMETER(uint32, PacketWidth)
 		SHADER_PARAMETER(FUintVector2, HashLayout)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, OpaqueDepth)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, Words)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, Depths)
 	END_GLOBAL_SHADER_PARAMETER_STRUCT()
@@ -196,19 +199,32 @@ namespace UE::MovieGraph::MaskGPU
 			Name == TEXT("TGPUSkinAPEXClothVertexFactoryDefault") || Name == TEXT("TGPUSkinAPEXClothVertexFactoryUnlimited");
 	}
 
-	static bool CompileSectionShader(const FMeshMaterialShaderPermutationParameters& P)
+	class FEvaluateSectionMaterial : SHADER_PERMUTATION_BOOL("CUSTOM_MASK_SECTION_MATERIAL");
+	using FSectionPermutation = TShaderPermutationDomain<FEvaluateSectionMaterial>;
+
+	static bool NeedsSectionPixelMaterial(const FMaterial& Material, bool bModifiesPosition, bool bUsesPixelDepthOffset)
 	{
-		return IsPCPlatform(P.Platform) && SupportsSectionFactory(*P.VertexFactoryType) && P.MaterialParameters.bIsSpecialEngineMaterial;
+		// TryAddMeshBatch in UE's HitProxy processor substitutes the default material
+		// for a single-sided, solid-coverage surface with no vertex displacement.
+		return !Material.WritesEveryPixel() || ((Material.IsTwoSided() || bModifiesPosition) &&
+			(bUsesPixelDepthOffset || Material.IsDitheredLODTransition()));
 	}
 
-	static const TCHAR* UnsupportedSection(const FMeshBatch& Mesh, const FPrimitiveSceneProxy& Primitive, const FMaterial& Material)
+	static bool CompileSectionShader(const FMeshMaterialShaderPermutationParameters& P)
+	{
+		if (!IsPCPlatform(P.Platform) || !SupportsSectionFactory(*P.VertexFactoryType)) { return false; }
+		const auto& M = P.MaterialParameters;
+		if (FSectionPermutation(P.PermutationId).Get<FEvaluateSectionMaterial>())
+		{
+			return IsTranslucentBlendMode(M) && (!M.bWritesEveryPixel || M.bIsDitheredLODTransition || M.bHasPixelDepthOffsetConnected);
+		}
+		return M.bIsSpecialEngineMaterial;
+	}
+
+	static const TCHAR* UnsupportedSection(const FMeshBatch& Mesh, const FPrimitiveSceneProxy& Primitive)
 	{
 		if (!SupportsSectionFactory(*Mesh.VertexFactory->GetType())) { return TEXT("sectionVertexFactory"); }
 		if (Primitive.GetCustomHitProxyIdBuffer() || Primitive.HasPerInstanceHitProxies()) { return TEXT("perVertexOrInstanceHitProxy"); }
-		if (!Material.WritesEveryPixel() || Material.MaterialUsesPixelDepthOffset_RenderThread() || Material.IsDitheredLODTransition())
-		{
-			return TEXT("sectionMaterialCoverageOrDepth");
-		}
 		return nullptr;
 	}
 
@@ -216,11 +232,12 @@ namespace UE::MovieGraph::MaskGPU
 	{
 		DECLARE_SHADER_TYPE(FSectionVS, MeshMaterial);
 	public:
+		using FPermutationDomain = FSectionPermutation;
 		FSectionVS() = default;
 		FSectionVS(const ShaderMetaType::CompiledShaderInitializerType& I) : FMeshMaterialShader(I) {}
 		static bool ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& P)
 		{
-			return CompileSectionShader(P) || (IsPCPlatform(P.Platform) && SupportsSectionFactory(*P.VertexFactoryType) &&
+			return CompileSectionShader(P) || (!P.PermutationId && IsPCPlatform(P.Platform) && SupportsSectionFactory(*P.VertexFactoryType) &&
 				IsTranslucentBlendMode(P.MaterialParameters) && P.MaterialParameters.bMaterialMayModifyMeshPosition && P.MaterialParameters.bWritesEveryPixel);
 		}
 	};
@@ -237,6 +254,7 @@ namespace UE::MovieGraph::MaskGPU
 	{
 		DECLARE_SHADER_TYPE(FSectionPS, MeshMaterial);
 	public:
+		using FPermutationDomain = FSectionPermutation;
 		FSectionPS() = default;
 		FSectionPS(const ShaderMetaType::CompiledShaderInitializerType& I) : FMeshMaterialShader(I)
 		{
@@ -281,30 +299,31 @@ namespace UE::MovieGraph::MaskGPU
 	public:
 
 		void DrawSection(const FMeshBatch& Mesh, uint64 Elements, const FPrimitiveSceneProxy* Primitive, int32 StaticMeshId,
-			const FSectionPlane& Plane, const FMaterial* Original, TShaderRef<FSectionVS> DisplacedVS)
+			const FSectionPlane& Plane, const FMaterial* Original, TMeshProcessorShaders<FSectionVS, FSectionPS> Shaders)
 		{
 			const auto Reject = [&](const TCHAR* Reason)
 			{
 				Capture.Failure = Reason;
 			};
-			// The native HitProxy shader uses triangle coverage for these materials.
-			// Preserve the original mesh's cull mode, including two-sided glass.
-			const bool bUseDisplacement = Original->MaterialModifiesMeshPosition_RenderThread();
-			const auto* CoverageProxy = UMaterial::GetDefaultMaterial(MD_Surface)->GetRenderProxy();
-			const FMaterial* CoverageMaterial = CoverageProxy->GetMaterialNoFallback(FeatureLevel);
-			FMaterialShaderTypes Types;
-			if (!bUseDisplacement) { Types.AddShaderType<FSectionVS>(); }
-			Types.AddShaderType<FSectionPS>();
-			FMaterialShaders Available;
-			if (!CoverageMaterial || !CoverageMaterial->TryGetShaders(Types, Mesh.VertexFactory->GetType(), Available))
+			const bool bOriginalVS = Shaders.VertexShader.IsValid();
+			const FMaterialRenderProxy* CoverageProxy = Mesh.MaterialRenderProxy;
+			const FMaterial* CoverageMaterial = Original;
+			if (!Shaders.PixelShader.IsValid())
 			{
-				Reject(TEXT("sectionShader"));
-				return;
+				CoverageProxy = UMaterial::GetDefaultMaterial(MD_Surface)->GetRenderProxy();
+				CoverageMaterial = CoverageProxy->GetMaterialNoFallback(FeatureLevel);
+				FMaterialShaderTypes Types;
+				if (!bOriginalVS) { Types.AddShaderType<FSectionVS>(); }
+				Types.AddShaderType<FSectionPS>();
+				FMaterialShaders Available;
+				if (!CoverageMaterial || !CoverageMaterial->TryGetShaders(Types, Mesh.VertexFactory->GetType(), Available))
+				{
+					Reject(TEXT("sectionShader"));
+					return;
+				}
+				Available.TryGetPixelShader(Shaders.PixelShader);
+				if (!bOriginalVS) { Available.TryGetVertexShader(Shaders.VertexShader); }
 			}
-			TMeshProcessorShaders<FSectionVS, FSectionPS> Shaders;
-			Available.TryGetPixelShader(Shaders.PixelShader);
-			if (bUseDisplacement) { Shaders.VertexShader = DisplacedVS; }
-			else { Available.TryGetVertexShader(Shaders.VertexShader); }
 			FSectionElement Element;
 			Element.InitializeMeshMaterialData(ViewIfDynamicMeshCommand, Primitive, Mesh, StaticMeshId, false);
 			Element.CoverageProxy = CoverageProxy;
@@ -312,8 +331,8 @@ namespace UE::MovieGraph::MaskGPU
 			Element.Rect = FIntVector4(Plane.Rect.Min.X, Plane.Rect.Min.Y, Plane.Rect.Width(), Plane.Rect.Height());
 			Element.Layout = FUintVector2(Plane.Offset, !Plane.Bits ? 3u : Plane.bDepth ? 2u : 0u);
 			const auto Override = ComputeMeshOverrideSettings(Mesh);
-			const auto* VertexProxy = bUseDisplacement ? Mesh.MaterialRenderProxy : CoverageProxy;
-			const auto* VertexMaterial = bUseDisplacement ? Original : CoverageMaterial;
+			const auto* VertexProxy = bOriginalVS ? Mesh.MaterialRenderProxy : CoverageProxy;
+			const auto* VertexMaterial = bOriginalVS ? Original : CoverageMaterial;
 			BuildMeshDrawCommands(Mesh, Elements, Primitive, *VertexProxy, *VertexMaterial, State, Shaders,
 				ComputeMeshFillMode(*Original, Override), ComputeMeshCullMode(*Original, Override),
 				FMeshDrawCommandSortKey::Default, EMeshPassFeatures::Default, Element);
@@ -337,7 +356,7 @@ namespace UE::MovieGraph::MaskGPU
 		const FMeshBatch* Mesh;
 		const FPrimitiveSceneProxy* Primitive;
 		const FMaterial* Material;
-		TShaderRef<FSectionVS> DisplacedVS;
+		TMeshProcessorShaders<FSectionVS, FSectionPS> MaterialShaders;
 		int32 StaticMeshId, PlaneIndex;
 	};
 
@@ -404,25 +423,32 @@ namespace UE::MovieGraph::MaskGPU
 				if (Capture.bNeedsSelectiveBlockers) { Capture.DrawnOpaque.Add(Component); }
 				return; // Already present in UE's opaque-only color and depth.
 			}
-			if (const TCHAR* Reason = UnsupportedSection(Mesh, *Primitive, *Material))
+			if (const TCHAR* Reason = UnsupportedSection(Mesh, *Primitive))
 			{
 				Capture.Failure = Reason;
 				return;
 			}
-			TShaderRef<FSectionVS> DisplacedVS;
-			if (Material->MaterialModifiesMeshPosition_RenderThread())
+			TMeshProcessorShaders<FSectionVS, FSectionPS> MaterialShaders;
+			const bool bDisplaced = Material->MaterialModifiesMeshPosition_RenderThread();
+			const bool bUsesPixelDepthOffset = Material->MaterialUsesPixelDepthOffset_RenderThread();
+			const bool bPixelMaterial = NeedsSectionPixelMaterial(*Material, bDisplaced, bUsesPixelDepthOffset);
+			if (bPixelMaterial || bDisplaced)
 			{
 				// Only use a published material permutation. TryGetShaders can enqueue new
 				// material compiles while native HitProxy commands are still using this proxy.
 				const auto* Map = Material->GetRenderingThreadShaderMap();
 				const auto* MeshMap = Map ? Map->GetMeshShaderMap(Mesh.VertexFactory->GetType()) : nullptr;
-				auto* Vertex = MeshMap ? MeshMap->GetShader(&FSectionVS::GetStaticType(), 0) : nullptr;
-				if (!Vertex)
+				FSectionPermutation Permutation;
+				Permutation.Set<FEvaluateSectionMaterial>(bPixelMaterial);
+				auto* Vertex = MeshMap ? MeshMap->GetShader(&FSectionVS::GetStaticType(), Permutation.ToDimensionValueId()) : nullptr;
+				auto* Pixel = MeshMap && bPixelMaterial ? MeshMap->GetShader(&FSectionPS::GetStaticType(), Permutation.ToDimensionValueId()) : nullptr;
+				if (!Vertex || (bPixelMaterial && !Pixel))
 				{
-					Capture.Failure = TEXT("displacedSectionShader");
+					Capture.Failure = bPixelMaterial ? TEXT("sectionPixelMaterialShader") : TEXT("displacedSectionShader");
 					return;
 				}
-				DisplacedVS = TShaderRef<FSectionVS>(static_cast<FSectionVS*>(Vertex), *Map);
+				MaterialShaders.VertexShader = TShaderRef<FSectionVS>(static_cast<FSectionVS*>(Vertex), *Map);
+				if (Pixel) { MaterialShaders.PixelShader = TShaderRef<FSectionPS>(static_cast<FSectionPS*>(Pixel), *Map); }
 			}
 			const FColor Id = HitId.GetColor();
 			const int32 Proxy = (int32(Id.R) << 16) | (int32(Id.G) << 8) | Id.B;
@@ -449,7 +475,8 @@ namespace UE::MovieGraph::MaskGPU
 				Index = &PlaneById.Add(Key, NewIndex);
 			}
 			else if (bUnbounded) { Capture.Planes[*Index].Rect = Capture.ContentRect; }
-			Meshes.Add({&Mesh, Primitive, Material, DisplacedVS, StaticMeshId, *Index});
+			Capture.bReadsOpaqueDepth |= bPixelMaterial && bUsesPixelDepthOffset;
+			Meshes.Add({&Mesh, Primitive, Material, MaterialShaders, StaticMeshId, *Index});
 		};
 		for (FSceneSetBitIterator Visible(View.PrimitiveVisibilityMap); Visible; ++Visible)
 		{
@@ -469,9 +496,9 @@ namespace UE::MovieGraph::MaskGPU
 			}
 			if (!Relevance.bStaticRelevance) { continue; }
 			const auto& LOD = View.PrimitivesLODMask[Index];
-			if ((LOD.IsLODRange() || LOD.IsDithered()) && Relevance.HasTranslucency())
+			if (LOD.IsLODRange() && Relevance.HasTranslucency())
 			{
-				Capture.Failure = TEXT("perInstanceOrDitheredLOD");
+				Capture.Failure = TEXT("perInstanceLODRange");
 				return;
 			}
 			for (int32 M = 0; M < Info->StaticMeshes.Num(); ++M)
@@ -479,6 +506,7 @@ namespace UE::MovieGraph::MaskGPU
 				if (LOD.ContainsLOD(Info->StaticMeshRelevances[M].GetLODIndex()))
 				{
 					const auto& Mesh = Info->StaticMeshes[M];
+					if (LOD.IsDithered() && !View.StaticMeshFadeOutDitheredLODMap[Mesh.Id] && !View.StaticMeshFadeInDitheredLODMap[Mesh.Id]) { continue; }
 					Collect(Mesh, Info->Proxy, Mesh.Id);
 				}
 			}
@@ -626,6 +654,7 @@ namespace UE::MovieGraph::MaskGPU
 		Uniforms->Words = Words;
 		Uniforms->HashLayout = HashLayout;
 		Uniforms->Depths = DepthUAV;
+		Uniforms->OpaqueDepth = bReadsOpaqueDepth ? Textures->Depth.Target : GSystemTextures.GetBlackDummy(Graph);
 		auto* P = Graph.AllocParameters<FSectionRasterParameters>();
 		P->View.View = View.ViewUniformBuffer;
 		P->View.InstancedView = View.GetInstancedViewUniformBuffer();
@@ -642,7 +671,7 @@ namespace UE::MovieGraph::MaskGPU
 				FSectionProcessor Processor(View, Context, *this);
 				for (const auto& Section : Collected)
 				{
-					Processor.DrawSection(*Section.Mesh, ~0ull, Section.Primitive, Section.StaticMeshId, Planes[Section.PlaneIndex], Section.Material, Section.DisplacedVS);
+					Processor.DrawSection(*Section.Mesh, ~0ull, Section.Primitive, Section.StaticMeshId, Planes[Section.PlaneIndex], Section.Material, Section.MaterialShaders);
 				}
 			});
 		if (Failure) { return; }
@@ -5461,7 +5490,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			else if (Code == TEXTVIEW("opaqueDepthExtent") || Code == TEXTVIEW("viewSkipped")) { Detail = TEXT("The renderer did not supply a matching, single-sample opaque depth surface for this mask view."); }
 			else if (Code == TEXTVIEW("sectionVertexFactory") || Code == TEXTVIEW("naniteSection")) { Detail = TEXT("This translucent geometry uses a rasterizer or vertex factory for which the plugin has no fragment collection shader."); }
 			else if (Code == TEXTVIEW("perVertexOrInstanceHitProxy")) { Detail = TEXT("The mesh assigns IDs per vertex or instance. This collector stores the ID of a mesh section and cannot distinguish those IDs."); }
-			else if (Code == TEXTVIEW("sectionMaterialCoverageOrDepth") || Code == TEXTVIEW("perInstanceOrDitheredLOD")) { Detail = TEXT("The mesh changes pixel coverage, depth or per-instance LOD in a shader that the collection pass cannot reproduce."); }
+			else if (Code == TEXTVIEW("perInstanceLODRange")) { Detail = TEXT("The mesh selects a per-instance LOD range."); }
+			else if (Code == TEXTVIEW("sectionPixelMaterialShader")) { Detail = TEXT("The material HitProxy section shaders are unavailable for this vertex factory."); }
 			else if (Code == TEXTVIEW("displacedSectionShader") || Code == TEXTVIEW("sectionShader") || Code == TEXTVIEW("materialUnavailable")) { Detail = TEXT("The current geometry/material has no published collection shader for this vertex factory."); }
 			else if (Code == TEXTVIEW("singleTraversalBudget")) { Detail = TEXT("The opaque IDs, minimum visibility storage and active effect buffers do not fit the available mask budget."); }
 			else if (Code == TEXTVIEW("sectionKeyRange") || Code == TEXTVIEW("sectionTextureExtent")) { Detail = TEXT("The section addresses exceed the collector's texture or 32-bit key range."); }
@@ -5496,9 +5526,8 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 			// Prepare loaded material resources before the first view. Publishing a
 			// shader map inside a temporal could invalidate its frozen HitProxy IDs.
 			using UE::MovieGraph::MaskGPU::FSectionVS;
+			using UE::MovieGraph::MaskGPU::FSectionPS;
 			const double Start = FPlatformTime::Seconds();
-			FMaterialShaderTypes Types;
-			Types.AddShaderType<FSectionVS>();
 			TArray<FMaterial*> Compiling;
 			TSet<FMaterial*> Visited;
 			TArray<const FVertexFactoryType*> Factories;
@@ -5511,19 +5540,29 @@ namespace UE::MoviePipelineExtensions::Private::CustomMaskGPU
 				FMaterial* Material = It->GetMaterialResource(GMaxRHIShaderPlatform);
 				if (!Material || Visited.Contains(Material)) { continue; }
 				Visited.Add(Material);
-				const auto* Map = Material->GetGameThreadShaderMap();
-				if (!Map || !IsTranslucentBlendMode(*Material) || !Material->MaterialModifiesMeshPosition_GameThread()) { continue; }
+				if (!Material->GetGameThreadShaderMap() || !IsTranslucentBlendMode(*Material)) { continue; }
+				const bool bDisplaced = Material->MaterialModifiesMeshPosition_GameThread();
+				const bool bPixelMaterial = UE::MovieGraph::MaskGPU::NeedsSectionPixelMaterial(*Material, bDisplaced, Material->MaterialUsesPixelDepthOffset_GameThread());
+				if (!bDisplaced && !bPixelMaterial) { continue; }
+				UE::MovieGraph::MaskGPU::FSectionPermutation Permutation;
+				Permutation.Set<UE::MovieGraph::MaskGPU::FEvaluateSectionMaterial>(bPixelMaterial);
+				const int32 PermutationId = Permutation.ToDimensionValueId();
+				FMaterialShaderTypes Types;
+				Types.AddShaderType<FSectionVS>(PermutationId);
+				if (bPixelMaterial) { Types.AddShaderType<FSectionPS>(PermutationId); }
 				for (const auto* Factory : Factories)
 				{
-					const auto* MeshMap = Map->GetMeshShaderMap(Factory);
-					if (!MeshMap || MeshMap->GetShader(&FSectionVS::GetStaticType(), 0)) { continue; }
+					const auto* Map = Material->GetGameThreadShaderMap();
+					const auto* MeshMap = Map ? Map->GetMeshShaderMap(Factory) : nullptr;
+					if (!MeshMap || (MeshMap->GetShader(&FSectionVS::GetStaticType(), PermutationId) &&
+						(!bPixelMaterial || MeshMap->GetShader(&FSectionPS::GetStaticType(), PermutationId)))) { continue; }
 					FMaterialShaders Available;
 					if (!Material->TryGetShaders(Types, Factory, Available)) { Compiling.AddUnique(Material); }
 				}
 			}
 			if (!Compiling.IsEmpty())
 			{
-				FMaterial::FinishCompilation(TEXT("MovieGraph displaced HitProxy sections"), Compiling);
+				FMaterial::FinishCompilation(TEXT("MovieGraph HitProxy section materials"), Compiling);
 				FlushRenderingCommands();
 				UE_LOG(LogMovieGraphCustomMaskGPU, Display, TEXT("[CustomMaskGPU] Stage=SectionShaderPreparation materials=%d ms=%.3f"),
 					Compiling.Num(), (FPlatformTime::Seconds() - Start) * 1000.);
@@ -5727,148 +5766,4 @@ EAntiAliasingMethod
 void UMovieGraphCustomMaskGPUNode::GetFormatResolveArgs(
 	FMovieGraphResolveArgs& OutMergedFormatArgs,
 	const FMovieGraphRenderDataIdentifier&
-		InRenderDataIdentifier) const
-{
-	const FString MetadataPrefix =
-		UE::MoviePipeline::GetMetadataPrefixPath(
-			InRenderDataIdentifier);
-	OutMergedFormatArgs.FilenameArguments.Add(
-		TEXT("mask_name"),
-		InRenderDataIdentifier.SubResourceName);
-	OutMergedFormatArgs.FilenameArguments.Add(
-		TEXT("ss_count"),
-		FString::FromInt(SpatialSampleCount));
-	OutMergedFormatArgs.FileMetadata.Add(
-		FString::Printf(
-			TEXT("%s/maskName"),
-			*MetadataPrefix),
-		InRenderDataIdentifier.SubResourceName);
-	OutMergedFormatArgs.FileMetadata.Add(
-		FString::Printf(
-			TEXT("%s/spatialSampleCount"),
-			*MetadataPrefix),
-		FString::FromInt(SpatialSampleCount));
-}
-
-bool UMovieGraphCustomMaskGPUNode::
-	GetNodeValidationErrors(
-		const FName& InBranchName,
-		const UMovieGraphEvaluatedConfig* InEvaluatedConfig,
-		TArray<FText>& OutValidationErrors) const
-{
-	bool bHasErrors = Super::GetNodeValidationErrors(
-		InBranchName,
-		InEvaluatedConfig,
-		OutValidationErrors);
-
-	const int32 ErrorCount = OutValidationErrors.Num();
-	UE::MoviePipelineExtensions::Private::FCustomMaskLists(*this).Evaluate(OutValidationErrors);
-	bHasErrors |= OutValidationErrors.Num() != ErrorCount;
-
-	return bHasErrors;
-}
-
-void UMovieGraphCustomMaskGPUNode::UpdateTelemetry(
-	FMoviePipelineShotRenderTelemetry* InTelemetry) const
-{
-	if (InTelemetry)
-	{
-		InTelemetry->bUsesObjectID = true;
-	}
-}
-
-#if WITH_EDITOR
-FText UMovieGraphCustomMaskGPUNode::GetNodeTitle(
-	const bool bGetDescriptive) const
-{
-	return NSLOCTEXT(
-		"MovieRenderGraph",
-		"CustomMaskGPUNodeTitle",
-		"CustomMask GPU");
-}
-
-FText UMovieGraphCustomMaskGPUNode::GetKeywords() const
-{
-	return NSLOCTEXT(
-		"MovieRenderGraph",
-		"CustomMaskNodeKeywords",
-		"custom stencil rgb mask channel id material actor component tag");
-}
-
-TArray<TPair<FName, UClass*>>
-	UMovieGraphCustomMaskGPUNode::
-		GetHiddenProperties() const
-{
-	return {
-		{
-			TEXT("RendererSubName"),
-			UMovieGraphRenderPassNode::StaticClass()
-		}
-	};
-}
-#endif
-
-TUniquePtr<
-	UE::MovieGraph::Rendering::FMovieGraphImagePassBase>
-	UMovieGraphCustomMaskGPUNode::CreateInstance() const
-{
-	return MakeUnique<
-		UE::MoviePipelineExtensions::Private::CustomMaskGPU::
-			FMovieGraphCustomMaskGPUPass>();
-}
-
-void UMovieGraphCustomMaskGPUNode::SetupImpl(const FMovieGraphRenderPassSetupData& InSetupData)
-{
-	// MovieGraph calls Setup on the class default object with an evaluated
-	// node per layer. Omit empty layers before the base creates view state,
-	// activates layer modifiers or registers any expected mask outputs.
-	FMovieGraphRenderPassSetupData ActiveSetup;
-	LensPipeline.Reset();
-	ActiveSetup.Renderer = InSetupData.Renderer;
-	for (const FMovieGraphRenderPassLayerData& Layer : InSetupData.Layers)
-	{
-		const auto* Node = Cast<UMovieGraphCustomMaskGPUNode>(Layer.RenderPassNode.Get());
-		if (Node && UE::MoviePipelineExtensions::Private::FCustomMaskLists(*Node).HasNamedMasks())
-		{
-			ActiveSetup.Layers.Add(Layer);
-			if (Node->bDeferredMotionBlur || Node->bDeferredDepthOfField)
-			{
-				LensPipeline = InSetupData.Renderer->GetOwningGraph();
-			}
-		}
-	}
-	Super::SetupImpl(ActiveSetup);
-}
-
-namespace UE::MoviePipelineExtensions::Private
-{
-	struct FLensMaskSubmissions
-	{
-		const UMovieGraphPipeline& Pipeline;
-		TArray<TUniqueFunction<void()>> Masks;
-	};
-
-	static FLensMaskSubmissions* ActiveLensSubmissions = nullptr;
-
-	void RenderScenePassesBeforeLensMasks(UMovieGraphPipeline& Pipeline, TFunctionRef<void()> RenderScenePasses)
-	{
-		check(IsInGameThread());
-		FLensMaskSubmissions Submissions{Pipeline, {}};
-		{
-			TGuardValue<FLensMaskSubmissions*> Scope(ActiveLensSubmissions, &Submissions);
-			RenderScenePasses();
-		}
-		for (auto& RenderMask : Submissions.Masks) { RenderMask(); }
-	}
-}
-
-void UMovieGraphCustomMaskGPUNode::RenderImpl(const FMovieGraphTraversalContext& Context, const FMovieGraphTimeStepData& Time)
-{
-	using UE::MoviePipelineExtensions::Private::ActiveLensSubmissions;
-	if (!Time.bDiscardOutput && ActiveLensSubmissions && LensPipeline.Get() == &ActiveLensSubmissions->Pipeline)
-	{
-		ActiveLensSubmissions->Masks.Add([this, Context, Time] { Super::RenderImpl(Context, Time); });
-		return;
-	}
-	Super::RenderImpl(Context, Time);
-}
+		InRenderDataIdent

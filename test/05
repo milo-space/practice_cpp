@@ -22,30 +22,43 @@ uint NextSectionSlot(uint Slot, uint Step, uint Capacity)
 #if VERTEXSHADER
 #include "/Engine/Private/HitProxyVertexShader.usf"
 
-void SectionVS(FVertexFactoryInput Input, out float4 Position : SV_Position
+void SectionVS(FVertexFactoryInput Input,
+#if CUSTOM_MASK_SECTION_MATERIAL
+	out FHitProxyVSOutput Vertex
+#else
+	out float4 Position : SV_Position
+#endif
 #if USE_GLOBAL_CLIP_PLANE
 	, out float ClipDistance : SV_ClipDistance
 #endif
 )
 {
+#if !CUSTOM_MASK_SECTION_MATERIAL
 	FHitProxyVSOutput Vertex;
+#endif
 	Main(Input, Vertex
 #if USE_GLOBAL_CLIP_PLANE
 		, ClipDistance
 #endif
 	);
+#if !CUSTOM_MASK_SECTION_MATERIAL
 	Position = Vertex.Position;
+#elif PER_INSTANCE_HITPROXY_ID || USE_INSTANCE_CULLING
+	// The section already owns its HitProxy ID. Only material interpolants are needed.
+	Vertex.InstanceHitProxyId = 0;
+#endif
 }
 #elif PIXELSHADER
+#if CUSTOM_MASK_SECTION_MATERIAL
+#include "/Engine/Private/HitProxyPixelShader.usf"
+#else
 #include "/Engine/Private/Common.ush"
+#endif
 
 int4 SectionRect;
 uint2 SectionLayout;
 
-// The hardware opaque depth test runs before UAV writes. No depth, stencil
-// or HitProxy color is changed. All addresses belong to this draw's section.
-[earlydepthstencil]
-void SectionPS(float4 Position : SV_Position)
+void StoreSection(float4 Position)
 {
 	int2 P = int2(Position.xy) - SectionRect.xy;
 	if (any(P < 0) || any(P >= SectionRect.zw)) return;
@@ -80,6 +93,46 @@ void SectionPS(float4 Position : SV_Position)
 	else
 		InterlockedOr(CustomMaskSections.Words[uint2(Word % CustomMaskSections.PacketWidth, Word / CustomMaskSections.PacketWidth)], 1u << (P.x & 31));
 }
+
+// Depth is read-only. UE's conservative PDO can only move a surviving
+// fragment farther away, so recheck its corrected depth before any UAV write.
+[earlydepthstencil]
+#if CUSTOM_MASK_SECTION_MATERIAL
+void SectionPS(FVertexFactoryInterpolantsVSToPS Interpolants, float4 PixelPosition : TEXCOORD6,
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+	float3 PixelPositionExcludingWPO : TEXCOORD7,
+#endif
+	FStereoPSInput StereoInput, INPUT_POSITION_QUALIFIERS float4 Position : SV_Position OPTIONAL_IsFrontFace)
+{
+	float4 UnusedHitProxyColor;
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	float DeviceDepth;
+#endif
+	Main(Interpolants,
+#if PER_INSTANCE_HITPROXY_ID || USE_INSTANCE_CULLING
+		0,
+#endif
+		PixelPosition,
+#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
+		PixelPositionExcludingWPO,
+#endif
+		StereoInput, Position, bIsFrontFace,
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+		DeviceDepth,
+#endif
+		UnusedHitProxyColor);
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	if (DeviceDepth <= CustomMaskSections.OpaqueDepth.Load(int3(Position.xy, 0)).r) return;
+	Position.z = DeviceDepth;
+#endif
+	StoreSection(Position);
+}
+#else
+void SectionPS(float4 Position : SV_Position)
+{
+	StoreSection(Position);
+}
+#endif
 #elif COMPUTESHADER
 #include "/Engine/Public/Platform.ush"
 

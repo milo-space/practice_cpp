@@ -1,138 +1,42 @@
 // Movie Graph Custom Mask GPU programs. Each entry point is compiled separately.
-// A zero key marks an empty slot. Writers and readers use the same probe sequence.
-uint SectionHash(uint Key)
-{
-	Key ^= Key >> 16;
-	Key *= 0x7feb352du;
-	Key ^= Key >> 15;
-	Key *= 0x846ca68bu;
-	return Key ^ (Key >> 16);
-}
-// With a prime capacity every non-zero step visits distinct slots.
-uint SectionProbeStep(uint Key, uint Capacity)
-{
-	return 1u + SectionHash(Key ^ 0x9e3779b9u) % (Capacity - 1u);
-}
-uint NextSectionSlot(uint Slot, uint Step, uint Capacity)
-{
-	Slot += Step;
-	return Slot >= Capacity ? Slot - Capacity : Slot;
-}
-#define SECTION_PROBES 512u
 #if VERTEXSHADER
 #include "/Engine/Private/HitProxyVertexShader.usf"
 
-void SectionVS(FVertexFactoryInput Input,
-#if CUSTOM_MASK_SECTION_MATERIAL
-	out FHitProxyVSOutput Vertex
-#else
-	out float4 Position : SV_Position
-#endif
+void SectionVS(FVertexFactoryInput Input, out float4 Position : SV_Position
 #if USE_GLOBAL_CLIP_PLANE
 	, out float ClipDistance : SV_ClipDistance
 #endif
 )
 {
-#if !CUSTOM_MASK_SECTION_MATERIAL
 	FHitProxyVSOutput Vertex;
-#endif
 	Main(Input, Vertex
 #if USE_GLOBAL_CLIP_PLANE
 		, ClipDistance
 #endif
 	);
-#if !CUSTOM_MASK_SECTION_MATERIAL
 	Position = Vertex.Position;
-#elif PER_INSTANCE_HITPROXY_ID || USE_INSTANCE_CULLING
-	// The section already owns its HitProxy ID. Only material interpolants are needed.
-	Vertex.InstanceHitProxyId = 0;
-#endif
 }
 #elif PIXELSHADER
-#if CUSTOM_MASK_SECTION_MATERIAL
-#include "/Engine/Private/HitProxyPixelShader.usf"
-#else
 #include "/Engine/Private/Common.ush"
-#endif
 
 int4 SectionRect;
 uint2 SectionLayout;
 
-void StoreSection(float4 Position)
+// The hardware opaque depth test runs before UAV writes. No depth, stencil
+// or HitProxy color is changed. All addresses belong to this draw's section.
+[earlydepthstencil]
+void SectionPS(float4 Position : SV_Position)
 {
 	int2 P = int2(Position.xy) - SectionRect.xy;
 	if (any(P < 0) || any(P >= SectionRect.zw)) return;
-	if (SectionLayout.y == 3)
-	{
-		uint Key = SectionLayout.x + P.y * ((SectionRect.z + 7) / 8) + uint(P.x) / 8u;
-		uint2 Table = CustomMaskSections.HashLayout;
-		uint Slot = SectionHash(Key) % Table.y;
-		uint Step = SectionProbeStep(Key, Table.y);
-		uint Width = CustomMaskSections.PacketWidth;
-		[loop] for (uint Probe = 0; Probe < min(SECTION_PROBES, Table.y); ++Probe)
-		{
-			uint Address = Table.x + 9u * Slot;
-			uint Previous;
-			InterlockedCompareExchange(CustomMaskSections.Words[uint2(Address % Width, Address / Width)], 0u, Key, Previous);
-			if (Previous == 0u || Previous == Key)
-			{
-				Address += 1u + (uint(P.x) & 7u);
-				InterlockedMax(CustomMaskSections.Words[uint2(Address % Width, Address / Width)], max(1u, asuint(Position.z)));
-				return;
-			}
-			Slot = NextSectionSlot(Slot, Step, Table.y);
-		}
-		InterlockedOr(CustomMaskSections.Depths[uint2(0,0)], 1u);
-		return;
-	}
 	bool StoreDepth = SectionLayout.y != 0;
 	uint Stride = StoreDepth ? SectionRect.z : (SectionRect.z + 31) / 32;
 	uint Word = SectionLayout.x + P.y * Stride + (StoreDepth ? P.x : P.x / 32);
 	if (StoreDepth)
-		InterlockedMax(CustomMaskSections.Words[uint2(Word % CustomMaskSections.PacketWidth, Word / CustomMaskSections.PacketWidth)], max(1u, asuint(Position.z)));
+		InterlockedMax(CustomMaskSections.Depths[uint2(Word % CustomMaskSections.DepthWidth, Word / CustomMaskSections.DepthWidth)], max(1u, asuint(Position.z)));
 	else
 		InterlockedOr(CustomMaskSections.Words[uint2(Word % CustomMaskSections.PacketWidth, Word / CustomMaskSections.PacketWidth)], 1u << (P.x & 31));
 }
-
-// Depth is read-only. UE's conservative PDO can only move a surviving
-// fragment farther away, so recheck its corrected depth before any UAV write.
-[earlydepthstencil]
-#if CUSTOM_MASK_SECTION_MATERIAL
-void SectionPS(FVertexFactoryInterpolantsVSToPS Interpolants, float4 PixelPosition : TEXCOORD6,
-#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
-	float3 PixelPositionExcludingWPO : TEXCOORD7,
-#endif
-	FStereoPSInput StereoInput, INPUT_POSITION_QUALIFIERS float4 Position : SV_Position OPTIONAL_IsFrontFace)
-{
-	float4 UnusedHitProxyColor;
-#if OUTPUT_PIXEL_DEPTH_OFFSET
-	float DeviceDepth;
-#endif
-	Main(Interpolants,
-#if PER_INSTANCE_HITPROXY_ID || USE_INSTANCE_CULLING
-		0,
-#endif
-		PixelPosition,
-#if USE_WORLD_POSITION_EXCLUDING_SHADER_OFFSETS
-		PixelPositionExcludingWPO,
-#endif
-		StereoInput, Position, bIsFrontFace,
-#if OUTPUT_PIXEL_DEPTH_OFFSET
-		DeviceDepth,
-#endif
-		UnusedHitProxyColor);
-#if OUTPUT_PIXEL_DEPTH_OFFSET
-	if (DeviceDepth <= CustomMaskSections.OpaqueDepth.Load(int3(Position.xy, 0)).r) return;
-	Position.z = DeviceDepth;
-#endif
-	StoreSection(Position);
-}
-#else
-void SectionPS(float4 Position : SV_Position)
-{
-	StoreSection(Position);
-}
-#endif
 #elif COMPUTESHADER
 #include "/Engine/Public/Platform.ush"
 
@@ -247,6 +151,48 @@ void LensUniformCS(uint2 P:SV_DispatchThreadID,uint2 Tile:SV_GroupID,uint Lane:S
 	GroupMemoryBarrierWithGroupSync();
 	if(Lane==0) UniformTiles[Tile]=uint2(AllBits,AnyBits);
 }
+#elif defined(CUSTOM_MASK_SECTION_RANKS)
+int4 Bounds;
+uint4 Layout;
+uint4 Neighbors;
+StructuredBuffer<uint4> Descriptors;
+Texture2D<uint> Depths;
+RWTexture2D<uint> Packed;
+
+uint LoadDepth(uint Word)
+{
+	return Depths.Load(int3(Word % Layout.w, Word / Layout.w, 0));
+}
+
+[numthreads(8, 8, 1)]
+void PackSectionRanksCS(uint2 Tid : SV_DispatchThreadID)
+{
+	uint Lanes = 32 / Layout.z;
+	uint Stride = (uint(Bounds.z) + Lanes - 1) / Lanes;
+	if (Tid.x >= Stride || Tid.y >= uint(Bounds.w)) return;
+	uint Result = 0;
+	for (uint I = 0; I < Lanes && Tid.x * Lanes + I < uint(Bounds.z); ++I)
+	{
+		uint X = Tid.x * Lanes + I;
+		uint Z = LoadDepth(Layout.x + Tid.y * Bounds.z + X);
+		if (Z == 0) continue;
+		uint Rank = 1;
+		int2 Pixel = Bounds.xy + int2(X, Tid.y);
+		for (uint J = 0; J < Neighbors.y; ++J)
+		{
+			int4 Other = int4(Descriptors[Neighbors.x + 2 * J]);
+			int2 P = Pixel - Other.xy;
+			if (any(P < 0) || any(P >= Other.zw)) continue;
+			uint2 Meta = Descriptors[Neighbors.x + 2 * J + 1].xy;
+			uint OtherZ = LoadDepth(Meta.x + P.y * Other.z + P.x);
+			Rank += OtherZ != 0 && (OtherZ < Z || (OtherZ == Z && Meta.y < Neighbors.z)) ? 1 : 0;
+		}
+		Result |= Rank << (I * Layout.z);
+	}
+	uint Word = Layout.y + Tid.y * Stride + Tid.x;
+	Packed[uint2(Word % Neighbors.w, Word / Neighbors.w)] = Result;
+}
+
 #elif defined(CUSTOM_MASK_COVERAGE_BATCH)
 Texture2D<uint> GroupPacket;
 RWTexture2D<uint> BatchPacket;
@@ -541,15 +487,6 @@ StructuredBuffer<uint> Membership;
 RWStructuredBuffer<uint> CapturedFields;
 uint4 InputLayout; // packet width, bits per selection, selected section count, selection code count
 uint4 FieldLayout; // first plane, words per plane, number of fields
-uint2 SectionHashLayout;
-#if CUSTOM_MASK_REMAP_SECTIONS
-#include "/Engine/Private/LensDistortion.ush"
-float4 SectionToViewport;
-int4 SectionRaster;
-int4 SectionOutput;
-Texture2D<float2> SectionUndistort;
-SamplerState SectionSampler;
-#endif
 
 uint PacketWord(uint I) { return SelectionIds.Load(int3(I % InputLayout.x, I / InputLayout.x, 0)); }
 uint VisibleSelection(int2 P)
@@ -558,43 +495,14 @@ uint VisibleSelection(int2 P)
 	uint Word = PacketWord(P.y * ((SourceSize.x + Lanes - 1) / Lanes) + P.x/Lanes);
 	uint Code = (Word >> ((P.x % Lanes)*InputLayout.y)) & ((1u<<InputLayout.y)-1u);
 	uint Nearest = 0;
-#if CUSTOM_MASK_REMAP_SECTIONS
-	if (any(P < SectionOutput.xy) || any(P >= SectionOutput.zw)) return Code;
-	float2 UV = (float2(P) + .5) * SectionToViewport.xy + SectionToViewport.zw;
-	UV = ApplyLensDistortionOnViewportUV(SectionUndistort, SectionSampler, UV);
-	P = clamp(int2(UV * SectionRaster.zw + SectionRaster.xy), SectionRaster.xy, SectionRaster.xy + SectionRaster.zw - 1);
-#endif
 	for (uint I = 0; I < InputLayout.z; ++I)
 	{
 		int4 Rect = int4(SectionData[2*I]);
 		int2 Q = P - Rect.xy;
 		if (any(Q < 0) || any(Q >= Rect.zw)) continue;
 		uint4 S = SectionData[2*I+1];
-#if CUSTOM_MASK_SPARSE_SECTIONS
-		if (S.y == 0)
-		{
-			uint Key = S.x + Q.y * S.z + uint(Q.x) / 8u;
-			uint Slot = SectionHash(Key) % SectionHashLayout.y;
-			uint Step = SectionProbeStep(Key, SectionHashLayout.y);
-			[loop] for (uint Probe = 0; Probe < min(SECTION_PROBES, SectionHashLayout.y); ++Probe)
-			{
-				uint Address = SectionHashLayout.x + 9u * Slot;
-				uint Found = PacketWord(Address);
-				if (Found == 0u) break;
-				if (Found == Key)
-				{
-					uint Depth = PacketWord(Address + 1u + (uint(Q.x) & 7u));
-					if (Depth > Nearest) { Nearest = Depth; Code = S.w; }
-					break;
-				}
-				Slot = NextSectionSlot(Slot, Step, SectionHashLayout.y);
-			}
-			continue;
-		}
-#endif
 		uint N = 32/S.y;
-		uint SectionWord = PacketWord(S.x + Q.y*S.z + Q.x/N);
-		uint Rank = S.y == 32 ? SectionWord : (SectionWord >> ((Q.x % N)*S.y)) & ((1u<<S.y)-1u);
+		uint Rank = (PacketWord(S.x + Q.y*S.z + Q.x/N) >> ((Q.x % N)*S.y)) & ((1u<<S.y)-1u);
 		if (Rank > Nearest) { Nearest = Rank; Code = S.w; }
 	}
 	return Code;
